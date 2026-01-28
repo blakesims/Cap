@@ -67,12 +67,11 @@ impl ClipAudioCache {
     }
 
     pub fn get(&mut self, clip_index: u32) -> Option<Arc<Vec<f32>>> {
-        if let Some(samples) = self.clips.get(&clip_index) {
+        let samples = self.clips.get(&clip_index).map(Arc::clone);
+        if samples.is_some() {
             self.touch(clip_index);
-            Some(Arc::clone(samples))
-        } else {
-            None
         }
+        samples
     }
 
     pub fn get_readonly(&self, clip_index: u32) -> Option<Arc<Vec<f32>>> {
