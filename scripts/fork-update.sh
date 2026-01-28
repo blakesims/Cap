@@ -53,6 +53,12 @@ build_release() {
         exit 1
     fi
 
+    echo "==> Signing app bundle (deep)..."
+    codesign --force --deep --sign "$SIGNING_IDENTITY" --timestamp=none "$BUILD_PATH"
+
+    echo "==> Verifying signature..."
+    codesign --verify --deep --strict "$BUILD_PATH"
+
     echo "==> Build complete: $BUILD_PATH"
 }
 
