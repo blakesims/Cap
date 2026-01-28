@@ -12,6 +12,7 @@ use ringbuf::{
     HeapRb,
     traits::{Consumer, Observer, Producer},
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::info;
 
@@ -41,6 +42,236 @@ pub fn compute_timeline_hash(timeline: &cap_project::TimelineConfiguration) -> u
         quantize(seg.timescale).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+const CLIP_CACHE_MAX_BYTES: usize = 500 * 1024 * 1024;
+const BYTES_PER_F32_SAMPLE: usize = std::mem::size_of::<f32>();
+
+pub struct ClipAudioCache {
+    clips: HashMap<u32, Arc<Vec<f32>>>,
+    access_order: Vec<u32>,
+    total_bytes: usize,
+    pub sample_rate: u32,
+    pub channels: usize,
+}
+
+impl ClipAudioCache {
+    pub fn new(sample_rate: u32, channels: usize) -> Self {
+        Self {
+            clips: HashMap::new(),
+            access_order: Vec::new(),
+            total_bytes: 0,
+            sample_rate,
+            channels,
+        }
+    }
+
+    pub fn get(&mut self, clip_index: u32) -> Option<Arc<Vec<f32>>> {
+        if let Some(samples) = self.clips.get(&clip_index) {
+            self.touch(clip_index);
+            Some(Arc::clone(samples))
+        } else {
+            None
+        }
+    }
+
+    pub fn get_readonly(&self, clip_index: u32) -> Option<Arc<Vec<f32>>> {
+        self.clips.get(&clip_index).map(Arc::clone)
+    }
+
+    pub fn insert(&mut self, clip_index: u32, samples: Vec<f32>) {
+        let entry_bytes = samples.len() * BYTES_PER_F32_SAMPLE;
+
+        if let Some(old) = self.clips.remove(&clip_index) {
+            self.total_bytes -= old.len() * BYTES_PER_F32_SAMPLE;
+            self.access_order.retain(|&k| k != clip_index);
+        }
+
+        while self.total_bytes + entry_bytes > CLIP_CACHE_MAX_BYTES && !self.access_order.is_empty()
+        {
+            let evict_key = self.access_order.remove(0);
+            if let Some(evicted) = self.clips.remove(&evict_key) {
+                self.total_bytes -= evicted.len() * BYTES_PER_F32_SAMPLE;
+            }
+        }
+
+        self.total_bytes += entry_bytes;
+        self.clips.insert(clip_index, Arc::new(samples));
+        self.access_order.push(clip_index);
+    }
+
+    pub fn invalidate(&mut self, clip_index: u32) {
+        if let Some(removed) = self.clips.remove(&clip_index) {
+            self.total_bytes -= removed.len() * BYTES_PER_F32_SAMPLE;
+            self.access_order.retain(|&k| k != clip_index);
+        }
+    }
+
+    pub fn contains(&self, clip_index: u32) -> bool {
+        self.clips.contains_key(&clip_index)
+    }
+
+    pub fn len(&self) -> usize {
+        self.clips.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.clips.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    fn touch(&mut self, clip_index: u32) {
+        self.access_order.retain(|&k| k != clip_index);
+        self.access_order.push(clip_index);
+    }
+}
+
+pub fn populate_clip_cache(
+    segments: &[AudioSegment],
+    project: &ProjectConfiguration,
+    output_info: AudioInfo,
+    cache: &mut ClipAudioCache,
+) {
+    let output_info = output_info.for_ffmpeg_output();
+    cache.sample_rate = output_info.sample_rate;
+    cache.channels = output_info.channels;
+
+    for (clip_index, segment) in segments.iter().enumerate() {
+        let clip_index = clip_index as u32;
+        if cache.contains(clip_index) {
+            continue;
+        }
+
+        if segment.tracks.is_empty() {
+            cache.insert(clip_index, Vec::new());
+            continue;
+        }
+
+        let clip_segments = vec![segment.clone()];
+        let mut renderer = AudioRenderer::new(clip_segments);
+
+        let max_samples = segment
+            .tracks
+            .iter()
+            .map(|t| t.data().sample_count())
+            .max()
+            .unwrap_or(0);
+
+        let clip_duration_secs = max_samples as f64 / AudioData::SAMPLE_RATE as f64;
+        let total_source_samples = max_samples;
+
+        let clip_config = project
+            .clips
+            .iter()
+            .find(|c| c.index == clip_index)
+            .cloned();
+        let single_clip_project = ProjectConfiguration {
+            timeline: None,
+            clips: clip_config
+                .map(|mut c| {
+                    c.index = 0;
+                    vec![c]
+                })
+                .unwrap_or_default(),
+            ..project.clone()
+        };
+
+        let can_bypass_resampler = AudioData::SAMPLE_RATE == output_info.sample_rate
+            && 2 == output_info.channels
+            && output_info.sample_format == AudioData::SAMPLE_FORMAT;
+
+        let estimated_output_samples =
+            (clip_duration_secs * output_info.sample_rate as f64) as usize * output_info.channels;
+
+        let mut decoded_samples: Vec<f32> = Vec::with_capacity(estimated_output_samples + 10000);
+        let chunk_size = 4096usize;
+
+        renderer.set_playhead(0.0, &single_clip_project);
+
+        let mut rendered_source_samples = 0usize;
+
+        if can_bypass_resampler {
+            while rendered_source_samples < total_source_samples {
+                let frame_opt = renderer.render_frame(chunk_size, &single_clip_project);
+                match frame_opt {
+                    Some(frame) => {
+                        let bytes_per_sample = std::mem::size_of::<f32>();
+                        let frame_samples = frame.samples() * output_info.channels;
+                        let frame_bytes = &frame.data(0)[0..frame_samples * bytes_per_sample];
+                        for chunk in frame_bytes.chunks(bytes_per_sample) {
+                            decoded_samples.push(f32::from_ne_bytes(
+                                chunk.try_into().unwrap_or([0; 4]),
+                            ));
+                        }
+                    }
+                    None => {
+                        let output_chunk_samples = (chunk_size as f64
+                            * output_info.sample_rate as f64
+                            / AudioData::SAMPLE_RATE as f64)
+                            as usize
+                            * output_info.channels;
+                        decoded_samples.extend(std::iter::repeat(0.0f32).take(output_chunk_samples));
+                    }
+                }
+                rendered_source_samples += chunk_size;
+            }
+        } else {
+            let mut resampler = AudioResampler::new(output_info).unwrap();
+            let bytes_per_sample = output_info.sample_size();
+            let output_chunk_samples = (chunk_size as f64 * output_info.sample_rate as f64
+                / AudioData::SAMPLE_RATE as f64) as usize
+                * output_info.channels;
+
+            while rendered_source_samples < total_source_samples {
+                let frame_opt = renderer.render_frame(chunk_size, &single_clip_project);
+                match frame_opt {
+                    Some(frame) => {
+                        let resampled = resampler.queue_and_process_frame(&frame);
+                        for chunk in resampled.chunks(bytes_per_sample) {
+                            let mut buf = [0u8; 4];
+                            buf[..chunk.len().min(4)].copy_from_slice(&chunk[..chunk.len().min(4)]);
+                            decoded_samples.push(f32::from_ne_bytes(buf));
+                        }
+                    }
+                    None => {
+                        if let Some(flushed) = resampler.flush_frame() {
+                            for chunk in flushed.chunks(bytes_per_sample) {
+                                let mut buf = [0u8; 4];
+                                buf[..chunk.len().min(4)]
+                                    .copy_from_slice(&chunk[..chunk.len().min(4)]);
+                                decoded_samples.push(f32::from_ne_bytes(buf));
+                            }
+                        }
+                        decoded_samples.extend(std::iter::repeat(0.0f32).take(output_chunk_samples));
+                    }
+                }
+                rendered_source_samples += chunk_size;
+            }
+
+            while let Some(flushed) = resampler.flush_frame() {
+                if flushed.is_empty() {
+                    break;
+                }
+                for chunk in flushed.chunks(bytes_per_sample) {
+                    let mut buf = [0u8; 4];
+                    buf[..chunk.len().min(4)].copy_from_slice(&chunk[..chunk.len().min(4)]);
+                    decoded_samples.push(f32::from_ne_bytes(buf));
+                }
+            }
+        }
+
+        info!(
+            clip_index = clip_index,
+            samples = decoded_samples.len(),
+            bytes = decoded_samples.len() * BYTES_PER_F32_SAMPLE,
+            "Cached decoded audio for clip"
+        );
+
+        cache.insert(clip_index, decoded_samples);
+    }
 }
 
 pub struct AudioRenderer {
@@ -611,6 +842,98 @@ impl<T: FromSampleBytes> PrerenderedAudioBuffer<T> {
         }
     }
 
+    pub fn from_clip_cache(
+        cache: &ClipAudioCache,
+        project: &ProjectConfiguration,
+        output_info: AudioInfo,
+    ) -> Option<Self> {
+        let output_info = output_info.for_ffmpeg_output();
+
+        let timeline = project.timeline.as_ref()?;
+        if timeline.segments.is_empty() {
+            return None;
+        }
+
+        if cache.sample_rate != output_info.sample_rate || cache.channels != output_info.channels {
+            return None;
+        }
+
+        let sample_rate = cache.sample_rate as f64;
+        let channels = cache.channels;
+        let bytes_per_sample = output_info.sample_size();
+
+        let total_duration = timeline.duration();
+        let estimated_samples = (total_duration * sample_rate) as usize * channels;
+        let mut samples: Vec<T> = Vec::with_capacity(estimated_samples + 1024);
+
+        let is_f32_direct = output_info.sample_format == AudioData::SAMPLE_FORMAT
+            && std::mem::size_of::<T>() == std::mem::size_of::<f32>();
+
+        for segment in &timeline.segments {
+            let segment_duration = segment.duration();
+
+            if segment.timescale != 1.0 {
+                let silence_samples = (segment_duration * sample_rate) as usize * channels;
+                samples.extend(std::iter::repeat(T::EQUILIBRIUM).take(silence_samples));
+                continue;
+            }
+
+            let clip_audio = match cache.get_readonly(segment.recording_clip) {
+                Some(audio) => audio,
+                None => return None,
+            };
+
+            let start_sample = (segment.start * sample_rate) as usize * channels;
+            let end_sample = (segment.end * sample_rate) as usize * channels;
+            let end_sample = end_sample.min(clip_audio.len());
+            let start_sample = start_sample.min(end_sample);
+
+            if start_sample >= end_sample {
+                let silence_samples = (segment_duration * sample_rate) as usize * channels;
+                samples.extend(std::iter::repeat(T::EQUILIBRIUM).take(silence_samples));
+                continue;
+            }
+
+            let slice = &clip_audio[start_sample..end_sample];
+
+            if is_f32_direct {
+                let src_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        slice.as_ptr() as *const T,
+                        slice.len(),
+                    )
+                };
+                samples.extend_from_slice(src_bytes);
+            } else {
+                for &f in slice {
+                    let converted: Vec<u8> = match output_info.sample_format {
+                        ffmpeg::format::Sample::I16(_) => {
+                            let i = (f * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                            i.to_ne_bytes().to_vec()
+                        }
+                        ffmpeg::format::Sample::I32(_) => {
+                            let i =
+                                (f * 2147483647.0).clamp(-2147483648.0, 2147483647.0) as i32;
+                            i.to_ne_bytes().to_vec()
+                        }
+                        ffmpeg::format::Sample::F64(_) => (f as f64).to_ne_bytes().to_vec(),
+                        _ => f.to_ne_bytes().to_vec(),
+                    };
+                    for chunk in converted.chunks(bytes_per_sample) {
+                        samples.push(T::from_bytes(chunk));
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            samples,
+            read_position: std::sync::atomic::AtomicUsize::new(0),
+            sample_rate: output_info.sample_rate,
+            channels,
+        })
+    }
+
     pub fn new(
         segments: Vec<AudioSegment>,
         project: &ProjectConfiguration,
@@ -737,5 +1060,71 @@ impl<T: FromSampleBytes> PrerenderedAudioBuffer<T> {
 
     pub fn into_samples(self) -> Vec<T> {
         self.samples
+    }
+
+    pub fn snapshot_at_playhead(&self, num_samples: usize) -> Vec<T> {
+        use std::sync::atomic::Ordering;
+        let read_pos = self.read_position.load(Ordering::Acquire);
+        let available = self.samples.len().saturating_sub(read_pos);
+        let to_copy = num_samples.min(available);
+        if to_copy > 0 {
+            self.samples[read_pos..read_pos + to_copy].to_vec()
+        } else {
+            vec![T::EQUILIBRIUM; num_samples]
+        }
+    }
+}
+
+const CROSSFADE_DURATION_MS: f64 = 15.0;
+
+pub struct CrossfadeState<T: FromSampleBytes> {
+    pub old_samples: Vec<T>,
+    pub remaining: usize,
+    pub total: usize,
+}
+
+impl<T: FromSampleBytes + cpal::Sample> CrossfadeState<T>
+where
+    T: cpal::FromSample<f32>,
+    f32: cpal::FromSample<T>,
+{
+    pub fn new(old_samples: Vec<T>) -> Self {
+        let total = old_samples.len();
+        Self {
+            old_samples,
+            remaining: total,
+            total,
+        }
+    }
+
+    pub fn crossfade_samples_for_rate(sample_rate: u32, channels: usize) -> usize {
+        let samples_per_ms = (sample_rate as f64 / 1000.0) * channels as f64;
+        (samples_per_ms * CROSSFADE_DURATION_MS) as usize
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.remaining > 0
+    }
+
+    pub fn apply(&mut self, buffer: &mut [T]) {
+        if !self.is_active() {
+            return;
+        }
+
+        let offset = self.total - self.remaining;
+        let to_blend = buffer.len().min(self.remaining);
+
+        for i in 0..to_blend {
+            let progress = (offset + i) as f32 / self.total as f32;
+            let new_weight = progress;
+            let old_weight = 1.0 - progress;
+
+            let new_val: f32 = buffer[i].to_sample();
+            let old_val: f32 = self.old_samples[offset + i].to_sample();
+            let blended = old_val * old_weight + new_val * new_weight;
+            buffer[i] = T::from_sample(blended);
+        }
+
+        self.remaining -= to_blend;
     }
 }
