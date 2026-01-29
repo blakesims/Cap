@@ -106,10 +106,15 @@ pub async fn export_video(
     settings: ExportSettings,
     editor: OptionalWindowEditorInstance,
 ) -> Result<PathBuf, String> {
-    let force_ffmpeg = true;
-    tracing::info!(
-        "Using FFmpeg decoder for export (ensures all frames can be decoded regardless of keyframe positions)"
-    );
+    let force_ffmpeg = match &settings {
+        ExportSettings::Mp4(s) => s.force_ffmpeg_decoder,
+        ExportSettings::Gif(_) => false,
+    };
+    if force_ffmpeg {
+        tracing::info!("Using FFmpeg decoder for export (user requested)");
+    } else {
+        tracing::info!("Using AVAssetReader decoder for export (default)");
+    }
 
     let _guard = if let Some(ref ed) = *editor {
         ed.export_active.store(true, Ordering::Release);
