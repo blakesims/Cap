@@ -16,14 +16,16 @@ usage() {
     echo "Usage: $0 <command>"
     echo ""
     echo "Commands:"
-    echo "  sync      Sync with upstream and rebase blake/stable"
-    echo "  build     Build release app"
-    echo "  install   Build and install to /Applications (auto-tags)"
-    echo "  launch    Launch app with proper stdout handling (for Raycast)"
-    echo "  versions  List installed build versions"
-    echo "  rollback  Rollback to a previous build version"
-    echo "  pull      Just pull latest blake/stable (for servers)"
-    echo "  status    Show branch status and pending changes"
+    echo "  sync        Sync with upstream and rebase blake/stable"
+    echo "  build       Build release app"
+    echo "  install     Build and install to /Applications (auto-tags)"
+    echo "  launch      Launch app with proper stdout handling (for Raycast)"
+    echo "  versions    List installed build versions"
+    echo "  rollback    Rollback to a previous build version"
+    echo "  pull        Just pull latest blake/stable (for servers)"
+    echo "  status      Show branch status and pending changes"
+    echo "  setup-hooks Install git hooks to prevent accidental merges"
+    echo "  safe-merge  Safely merge from upstream (tagged releases only)"
     echo ""
 }
 
@@ -46,6 +48,14 @@ sync_upstream() {
 
 build_release() {
     echo "==> Building release..."
+
+    export CAP_FORK_BUILD=true
+    export CAP_FORK_COMMIT=$(git rev-parse HEAD)
+    export CAP_FORK_BUILD_DATE=$(date +%Y-%m-%d)
+
+    echo "    Fork build: $CAP_FORK_COMMIT"
+    echo "    Build date: $CAP_FORK_BUILD_DATE"
+
     pnpm tauri:build || true
 
     if [ ! -d "$BUILD_PATH" ]; then
@@ -60,6 +70,7 @@ build_release() {
     codesign --verify --deep --strict "$BUILD_PATH"
 
     echo "==> Build complete: $BUILD_PATH"
+    echo "    Commit: $CAP_FORK_COMMIT"
 }
 
 install_app() {
@@ -202,6 +213,94 @@ show_status() {
     git status --short
 }
 
+setup_hooks() {
+    echo "==> Installing git hooks..."
+
+    local hook_dir="$REPO_DIR/.git/hooks"
+    mkdir -p "$hook_dir"
+
+    cat > "$hook_dir/pre-merge-commit" << 'HOOK'
+#!/bin/bash
+echo ""
+echo "⚠️  WARNING: You are about to create a merge commit!"
+echo ""
+echo "For fork maintenance, prefer:"
+echo "  1. Cherry-pick specific commits: git cherry-pick <commit>"
+echo "  2. Use safe-merge for releases: ./scripts/fork-update.sh safe-merge <tag>"
+echo ""
+echo "If you really want to merge, run: git merge --no-verify"
+echo ""
+exit 1
+HOOK
+
+    chmod +x "$hook_dir/pre-merge-commit"
+
+    echo "==> Git hooks installed!"
+    echo "    - pre-merge-commit: Prevents accidental merges"
+    echo ""
+    echo "To bypass: git merge --no-verify"
+}
+
+safe_merge() {
+    local target="${1:-}"
+
+    if [ -z "$target" ]; then
+        echo "Usage: $0 safe-merge <tag>"
+        echo ""
+        echo "Available release tags from upstream:"
+        git fetch upstream --tags 2>/dev/null
+        git tag -l 'v*' --sort=-version:refname | head -10
+        echo ""
+        echo "Example: $0 safe-merge v0.4.5"
+        exit 1
+    fi
+
+    git fetch upstream --tags
+
+    if ! git rev-parse "$target" >/dev/null 2>&1; then
+        echo "Error: Tag '$target' not found"
+        exit 1
+    fi
+
+    local tag_type
+    tag_type=$(git cat-file -t "$target" 2>/dev/null)
+    if [ "$tag_type" != "tag" ] && [ "$tag_type" != "commit" ]; then
+        echo "Error: '$target' is not a valid tag or commit"
+        exit 1
+    fi
+
+    echo "==> Safe merge from: $target"
+    echo ""
+
+    local commits_to_add
+    commits_to_add=$(git log --oneline "HEAD..$target" 2>/dev/null | wc -l | tr -d ' ')
+
+    if [ "$commits_to_add" -eq 0 ]; then
+        echo "Already up to date with $target"
+        exit 0
+    fi
+
+    echo "Commits to be added: $commits_to_add"
+    echo ""
+    git log --oneline "HEAD..$target" | head -20
+    echo ""
+
+    read -p "Proceed with merge? (y/N) " -n 1 -r
+    echo
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        echo "Aborted."
+        exit 1
+    fi
+
+    echo "==> Merging $target..."
+    git merge "$target" --no-verify -m "Merge upstream $target into blake/stable"
+
+    echo ""
+    echo "==> Merge complete!"
+    echo "    Now test: pnpm run dev:desktop"
+    echo "    Then build: ./scripts/fork-update.sh install"
+}
+
 case "${1:-}" in
     sync)
         sync_upstream
@@ -226,6 +325,12 @@ case "${1:-}" in
         ;;
     status)
         show_status
+        ;;
+    setup-hooks)
+        setup_hooks
+        ;;
+    safe-merge)
+        safe_merge "${2:-}"
         ;;
     *)
         usage

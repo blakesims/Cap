@@ -104,13 +104,24 @@ export default function Settings(props: RouteSectionProps) {
 						{(v) => (
 							<div class="mb-2 text-xs text-gray-11 flex flex-col items-start gap-0.5">
 								<span>v{v()}</span>
-								<button
-									type="button"
-									class="text-gray-11 hover:text-gray-12 underline transition-colors"
-									onClick={() => shell.open("https://cap.so/download/versions")}
-								>
-									View previous versions
-								</button>
+								<Show when={import.meta.env.VITE_IS_FORK_BUILD} fallback={
+									<button
+										type="button"
+										class="text-gray-11 hover:text-gray-12 underline transition-colors"
+										onClick={() => shell.open("https://cap.so/download/versions")}
+									>
+										View previous versions
+									</button>
+								}>
+									<span class="text-[10px] text-gray-9">
+										Fork build: {import.meta.env.VITE_FORK_COMMIT?.slice(0, 8) || "dev"}
+									</span>
+									<Show when={import.meta.env.VITE_FORK_BUILD_DATE}>
+										<span class="text-[10px] text-gray-9">
+											Built: {import.meta.env.VITE_FORK_BUILD_DATE}
+										</span>
+									</Show>
+								</Show>
 							</div>
 						)}
 					</Show>

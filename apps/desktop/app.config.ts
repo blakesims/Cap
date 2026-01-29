@@ -4,6 +4,10 @@ import topLevelAwait from "vite-plugin-top-level-await";
 import wasm from "vite-plugin-wasm";
 import tsconfigPaths from "vite-tsconfig-paths";
 
+const isForkBuild = process.env.CAP_FORK_BUILD === "true";
+const forkCommit = process.env.CAP_FORK_COMMIT || "";
+const forkBuildDate = process.env.CAP_FORK_BUILD_DATE || "";
+
 export default defineConfig({
 	ssr: false,
 	server: { preset: "static" },
@@ -36,6 +40,9 @@ export default defineConfig({
 		],
 		define: {
 			"import.meta.vitest": "undefined",
+			"import.meta.env.VITE_IS_FORK_BUILD": JSON.stringify(isForkBuild),
+			"import.meta.env.VITE_FORK_COMMIT": JSON.stringify(forkCommit),
+			"import.meta.env.VITE_FORK_BUILD_DATE": JSON.stringify(forkBuildDate),
 		},
 		optimizeDeps: {
 			include: [

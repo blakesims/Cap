@@ -394,6 +394,7 @@ export default function () {
 let hasChecked = false;
 function createUpdateCheck() {
 	if (import.meta.env.DEV) return;
+	if (import.meta.env.VITE_IS_FORK_BUILD) return;
 
 	const navigate = useNavigate();
 
