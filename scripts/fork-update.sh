@@ -214,33 +214,15 @@ show_status() {
 }
 
 setup_hooks() {
-    echo "==> Installing git hooks..."
+    echo "==> Configuring merge protection..."
 
-    local git_dir
-    git_dir=$(git rev-parse --git-dir)
-    local hook_dir="$git_dir/hooks"
-    mkdir -p "$hook_dir"
+    git config merge.ff only
 
-    cat > "$hook_dir/pre-merge-commit" << 'HOOK'
-#!/bin/bash
-echo ""
-echo "⚠️  WARNING: You are about to create a merge commit!"
-echo ""
-echo "For fork maintenance, prefer:"
-echo "  1. Cherry-pick specific commits: git cherry-pick <commit>"
-echo "  2. Use safe-merge for releases: ./scripts/fork-update.sh safe-merge <tag>"
-echo ""
-echo "If you really want to merge, run: git merge --no-verify"
-echo ""
-exit 1
-HOOK
-
-    chmod +x "$hook_dir/pre-merge-commit"
-
-    echo "==> Git hooks installed!"
-    echo "    - pre-merge-commit: Prevents accidental merges"
+    echo "==> Merge protection enabled!"
+    echo "    - git merge will FAIL for non-fast-forward merges"
+    echo "    - Use './scripts/fork-update.sh safe-merge <tag>' for upstream merges"
     echo ""
-    echo "To bypass: git merge --no-verify"
+    echo "To bypass: git merge --no-ff <branch>"
 }
 
 safe_merge() {
@@ -295,7 +277,7 @@ safe_merge() {
     fi
 
     echo "==> Merging $target..."
-    git merge "$target" --no-verify -m "Merge upstream $target into blake/stable"
+    git merge "$target" --no-ff -m "Merge upstream $target into blake/stable"
 
     echo ""
     echo "==> Merge complete!"
