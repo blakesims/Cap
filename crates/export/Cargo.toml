@@ -31,6 +31,7 @@ rgb = "0.8"
 workspace-hack = { version = "0.1", path = "../workspace-hack" }
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.5.41", features = ["derive"] }
 directories = "6.0.0"
 inquire = "0.7.5"
