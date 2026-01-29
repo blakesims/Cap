@@ -216,7 +216,9 @@ show_status() {
 setup_hooks() {
     echo "==> Installing git hooks..."
 
-    local hook_dir="$REPO_DIR/.git/hooks"
+    local git_dir
+    git_dir=$(git rev-parse --git-dir)
+    local hook_dir="$git_dir/hooks"
     mkdir -p "$hook_dir"
 
     cat > "$hook_dir/pre-merge-commit" << 'HOOK'
