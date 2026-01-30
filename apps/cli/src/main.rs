@@ -1,13 +1,17 @@
+pub mod config;
+pub mod queue;
 mod record;
 
 use std::{
-    io::{Write, stdout},
+    io::{IsTerminal, Write, stdout},
     path::PathBuf,
 };
 
 use cap_export::ExporterBase;
-use cap_project::XY;
+use cap_project::{RecordingMeta, XY};
 use clap::{Args, Parser, Subcommand};
+use config::CliConfig;
+use queue::{ExportJob, ExportQueue, JobStatus, QueueExportSettings};
 use record::RecordStart;
 use serde_json::json;
 use tracing::*;
@@ -25,6 +29,10 @@ enum Commands {
     Export(Export),
     /// Start a recording or list available capture targets and devices
     Record(RecordArgs),
+    /// Manage export queue
+    Queue(QueueArgs),
+    /// Configure CLI defaults
+    Config(ConfigArgs),
 }
 
 #[derive(Args)]
@@ -47,6 +55,1208 @@ enum RecordCommands {
     /// List cameras available for capturing
     Cameras,
     // Mics,
+}
+
+#[derive(Args)]
+struct QueueArgs {
+    #[command(subcommand)]
+    command: QueueCommands,
+}
+
+#[derive(Subcommand)]
+enum QueueCommands {
+    /// Add a recording to the export queue (interactive if no path given)
+    Add(QueueAdd),
+    /// List queued exports
+    List,
+    /// Run queued exports
+    Run(QueueRun),
+    /// Remove a job from the queue
+    Remove(QueueRemove),
+    /// Clear completed/failed jobs from the queue
+    Clear,
+}
+
+#[derive(Args)]
+struct ConfigArgs {
+    #[command(subcommand)]
+    command: ConfigCommands,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommands {
+    /// Show current configuration
+    Show,
+    /// Set recordings directory
+    SetRecordingsDir { path: PathBuf },
+    /// Set output directory for exports
+    SetOutputDir { path: PathBuf },
+    /// Set default FPS
+    SetFps { fps: u32 },
+    /// Set default compression (Maximum, Social, Web, Potato)
+    SetCompression { level: String },
+    /// Set default format (mp4, gif)
+    SetFormat { format: String },
+    /// Set whether to delete originals by default
+    SetDeleteOriginal { value: bool },
+}
+
+#[derive(Args)]
+struct QueueRemove {
+    job_id: String,
+}
+
+#[derive(Args)]
+struct QueueAdd {
+    project_path: Option<PathBuf>,
+
+    #[arg(long, short = 'o')]
+    output: Option<PathBuf>,
+
+    #[arg(long)]
+    delete_original: Option<bool>,
+
+    #[arg(long)]
+    format: Option<String>,
+
+    #[arg(long)]
+    fps: Option<u32>,
+
+    #[arg(long)]
+    resolution: Option<String>,
+
+    #[arg(long)]
+    compression: Option<String>,
+
+    #[arg(long)]
+    bpp: Option<f32>,
+
+    #[arg(long)]
+    force_ffmpeg_decoder: bool,
+
+    #[arg(long)]
+    force: bool,
+}
+
+impl QueueAdd {
+    fn run(self) -> Result<(), String> {
+        let config = CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+
+        if let Some(path) = self.project_path.clone() {
+            self.add_single_project(path, &config)
+        } else {
+            self.run_interactive(&config)
+        }
+    }
+
+    fn run_interactive(self, config: &CliConfig) -> Result<(), String> {
+        use colored::Colorize;
+        use inquire::MultiSelect;
+
+        let recordings_dir = config.get_recordings_dir();
+
+        if !recordings_dir.exists() {
+            return Err(format!(
+                "Recordings directory does not exist: {}\nRun 'cap config set-recordings-dir <path>' to configure.",
+                recordings_dir.display()
+            ));
+        }
+
+        println!();
+        println!("{}", "╭─────────────────────────────────────────────────────────────╮".cyan());
+        println!("{}", "│                    Cap Export Queue                         │".cyan());
+        println!("{}", "╰─────────────────────────────────────────────────────────────╯".cyan());
+        println!();
+
+        println!("{}", "Configuration:".bold());
+        println!(
+            "  {} {}",
+            "Recordings:".dimmed(),
+            recordings_dir.display().to_string().white()
+        );
+        if let Some(output_dir) = config.get_output_dir() {
+            println!(
+                "  {} {}",
+                "Output:".dimmed(),
+                output_dir.display().to_string().green()
+            );
+        } else {
+            println!(
+                "  {} {}",
+                "Output:".dimmed(),
+                "(not set - run 'cap config set-output-dir')".yellow()
+            );
+        }
+        println!(
+            "  {} {} fps, {} compression",
+            "Defaults:".dimmed(),
+            config.default_fps.to_string().white(),
+            config.default_compression.white()
+        );
+        println!();
+
+        let queue = ExportQueue::load().map_err(|e| format!("Failed to load queue: {}", e))?;
+
+        let mut recordings: Vec<RecordingInfo> = Vec::new();
+
+        for entry in std::fs::read_dir(&recordings_dir)
+            .map_err(|e| format!("Failed to read recordings directory: {}", e))?
+        {
+            let entry = entry.map_err(|e| format!("Failed to read entry: {}", e))?;
+            let path = entry.path();
+
+            if !path.is_dir() || !path.to_string_lossy().ends_with(".cap") {
+                continue;
+            }
+
+            if let Some(info) = RecordingInfo::load(&path, &queue) {
+                recordings.push(info);
+            }
+        }
+
+        recordings.sort_by(|a, b| b.mtime.cmp(&a.mtime));
+
+        if recordings.is_empty() {
+            println!(
+                "{}",
+                "No .cap recordings found in the recordings directory.".yellow()
+            );
+            return Ok(());
+        }
+
+        let selectable: Vec<&RecordingInfo> = recordings
+            .iter()
+            .filter(|r| {
+                matches!(r.status, RecordingStatus::NotQueued | RecordingStatus::Failed)
+                    || self.force
+            })
+            .collect();
+
+        if selectable.is_empty() {
+            println!("{}", "All recordings are already queued or exported.".yellow());
+            println!();
+            for rec in &recordings {
+                println!("  {} {}", rec.status_icon().dimmed(), rec.display_line());
+            }
+            return Ok(());
+        }
+
+        let options: Vec<String> = selectable.iter().map(|r| r.display_line()).collect();
+
+        println!(
+            "{}",
+            "Select recordings to add to queue:".bold().cyan()
+        );
+        println!(
+            "{}",
+            "  ↑/↓ navigate • Space toggle • Enter confirm • Esc cancel"
+                .dimmed()
+        );
+        println!();
+
+        let selected = MultiSelect::new("", options.clone())
+            .with_vim_mode(true)
+            .with_page_size(15)
+            .prompt();
+
+        let selected = match selected {
+            Ok(s) => s,
+            Err(_) => {
+                println!("{}", "Cancelled.".yellow());
+                return Ok(());
+            }
+        };
+
+        if selected.is_empty() {
+            println!("{}", "No recordings selected.".yellow());
+            return Ok(());
+        }
+
+        let mut queue = ExportQueue::load().map_err(|e| format!("Failed to load queue: {}", e))?;
+
+        let mut added = 0;
+        println!();
+
+        for selected_label in &selected {
+            let idx = options.iter().position(|o| o == selected_label);
+            if let Some(idx) = idx {
+                let rec = selectable[idx];
+
+                match self.add_project_to_queue(rec.path.clone(), config, &mut queue) {
+                    Ok(job_id) => {
+                        println!(
+                            "  {} {} {}",
+                            "✓".green(),
+                            rec.pretty_name.white(),
+                            format!("({})", &job_id[..8]).dimmed()
+                        );
+                        added += 1;
+                    }
+                    Err(e) => {
+                        println!(
+                            "  {} {} - {}",
+                            "✗".red(),
+                            rec.pretty_name.white(),
+                            e.red()
+                        );
+                    }
+                }
+            }
+        }
+
+        if added > 0 {
+            queue
+                .save()
+                .map_err(|e| format!("Failed to save queue: {}", e))?;
+
+            println!();
+            println!(
+                "{}",
+                format!(
+                    "Added {} recording(s) to queue. Run 'cap queue run' to export.",
+                    added
+                )
+                .green()
+                .bold()
+            );
+        }
+
+        Ok(())
+    }
+
+    fn add_single_project(self, path: PathBuf, config: &CliConfig) -> Result<(), String> {
+        if !path.exists() {
+            return Err(format!("Project path does not exist: {}", path.display()));
+        }
+
+        let project_path = path
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve project path: {}", e))?;
+
+        if !project_path.to_string_lossy().ends_with(".cap") {
+            return Err("Project path must end with .cap".to_string());
+        }
+
+        let mut queue = ExportQueue::load().map_err(|e| format!("Failed to load queue: {}", e))?;
+
+        if !self.force {
+            let has_pending = queue
+                .jobs
+                .iter()
+                .any(|job| job.project_path == project_path && job.status == JobStatus::Pending);
+
+            if has_pending {
+                return Err(
+                    "Project already queued for export. Use --force to add anyway.".to_string(),
+                );
+            }
+        }
+
+        let job_id = self.add_project_to_queue(project_path.clone(), config, &mut queue)?;
+
+        queue
+            .save()
+            .map_err(|e| format!("Failed to save queue: {}", e))?;
+
+        let format = self
+            .format
+            .as_ref()
+            .unwrap_or(&config.default_format)
+            .to_lowercase();
+
+        println!("Added job {} to queue", job_id);
+        println!("  Project: {}", project_path.display());
+        println!("  Format: {}", format);
+
+        Ok(())
+    }
+
+    fn add_project_to_queue(
+        &self,
+        project_path: PathBuf,
+        config: &CliConfig,
+        queue: &mut ExportQueue,
+    ) -> Result<String, String> {
+        let meta = RecordingMeta::load_for_project(&project_path)
+            .map_err(|e| format!("Failed to load recording metadata: {}", e))?;
+
+        let studio_meta = meta
+            .studio_meta()
+            .ok_or_else(|| "Only studio recordings can be queued".to_string())?;
+
+        let status = studio_meta.status();
+        if !matches!(status, cap_project::StudioRecordingStatus::Complete) {
+            return Err(format!("Recording is not complete (status: {:?})", status));
+        }
+
+        let pretty_name = meta.pretty_name.clone();
+
+        let default_resolution = get_default_resolution(&project_path, studio_meta)?;
+
+        let resolution = if let Some(res_str) = &self.resolution {
+            parse_resolution(res_str)?
+        } else {
+            default_resolution
+        };
+
+        let format = self
+            .format
+            .as_ref()
+            .unwrap_or(&config.default_format)
+            .to_lowercase();
+
+        let settings = match format.as_str() {
+            "mp4" => {
+                let fps = self.fps.unwrap_or(config.default_fps);
+                let compression_str = self
+                    .compression
+                    .as_ref()
+                    .unwrap_or(&config.default_compression);
+                let compression = parse_compression(compression_str)?;
+
+                QueueExportSettings::Mp4(cap_export::mp4::Mp4ExportSettings {
+                    fps,
+                    resolution_base: resolution,
+                    compression,
+                    custom_bpp: self.bpp,
+                    force_ffmpeg_decoder: self.force_ffmpeg_decoder,
+                })
+            }
+            "gif" => {
+                let fps = self.fps.unwrap_or(15);
+
+                QueueExportSettings::Gif(cap_export::gif::GifExportSettings {
+                    fps,
+                    resolution_base: resolution,
+                    quality: None,
+                })
+            }
+            _ => return Err(format!("Unsupported format: {}", format)),
+        };
+
+        let output_path = self.output.clone().or_else(|| {
+            config.get_output_dir().map(|dir| {
+                let ext = if format == "gif" { "gif" } else { "mp4" };
+                dir.join(format!("{}.{}", pretty_name, ext))
+            })
+        });
+
+        let delete_original = self.delete_original.unwrap_or(config.delete_original);
+
+        let job = ExportJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            project_path,
+            output_path,
+            status: JobStatus::Pending,
+            delete_original,
+            settings,
+            pretty_name: Some(pretty_name),
+            added_at: chrono::Utc::now(),
+            started_at: None,
+            completed_at: None,
+            error: None,
+            deleted_at: None,
+            output_size_bytes: None,
+        };
+
+        let job_id = job.id.clone();
+        queue.add_job(job);
+        Ok(job_id)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RecordingStatus {
+    NotQueued,
+    Pending,
+    InProgress,
+    Completed,
+    Failed,
+    Incomplete,
+}
+
+impl RecordingStatus {
+    fn as_str(&self) -> &'static str {
+        match self {
+            RecordingStatus::NotQueued => "not queued",
+            RecordingStatus::Pending => "pending",
+            RecordingStatus::InProgress => "in progress",
+            RecordingStatus::Completed => "completed",
+            RecordingStatus::Failed => "failed",
+            RecordingStatus::Incomplete => "incomplete",
+        }
+    }
+}
+
+fn get_recording_status(path: &PathBuf, queue: &ExportQueue) -> RecordingStatus {
+    if let Ok(meta) = RecordingMeta::load_for_project(path) {
+        if let Some(studio_meta) = meta.studio_meta() {
+            if !matches!(
+                studio_meta.status(),
+                cap_project::StudioRecordingStatus::Complete
+            ) {
+                return RecordingStatus::Incomplete;
+            }
+        }
+    } else {
+        return RecordingStatus::Incomplete;
+    }
+
+    for job in &queue.jobs {
+        if job.project_path == *path {
+            return match job.status {
+                JobStatus::Pending => RecordingStatus::Pending,
+                JobStatus::InProgress => RecordingStatus::InProgress,
+                JobStatus::Completed => RecordingStatus::Completed,
+                JobStatus::Failed => RecordingStatus::Failed,
+                _ => RecordingStatus::NotQueued,
+            };
+        }
+    }
+
+    RecordingStatus::NotQueued
+}
+
+#[derive(Debug, Clone)]
+struct RecordingInfo {
+    path: PathBuf,
+    pretty_name: String,
+    date: chrono::DateTime<chrono::Local>,
+    mtime: std::time::SystemTime,
+    status: RecordingStatus,
+}
+
+impl RecordingInfo {
+    fn load(path: &PathBuf, queue: &ExportQueue) -> Option<Self> {
+        let meta = RecordingMeta::load_for_project(path).ok()?;
+
+        let studio_meta = meta.studio_meta();
+        let is_complete = studio_meta
+            .map(|sm| matches!(sm.status(), cap_project::StudioRecordingStatus::Complete))
+            .unwrap_or(false);
+
+        let status = if !is_complete {
+            RecordingStatus::Incomplete
+        } else {
+            get_recording_status(path, queue)
+        };
+
+        let mtime = std::fs::metadata(path).ok()?.modified().ok()?;
+        let date: chrono::DateTime<chrono::Local> = mtime.into();
+
+        Some(Self {
+            path: path.clone(),
+            pretty_name: meta.pretty_name,
+            date,
+            mtime,
+            status,
+        })
+    }
+
+    fn display_line(&self) -> String {
+        use colored::Colorize;
+
+        let date_str = self.date.format("%Y-%m-%d %H:%M").to_string();
+        let status_suffix = match self.status {
+            RecordingStatus::NotQueued => "".to_string(),
+            RecordingStatus::Pending => " [QUEUED]".yellow().to_string(),
+            RecordingStatus::InProgress => " [EXPORTING]".blue().to_string(),
+            RecordingStatus::Completed => " [EXPORTED]".green().to_string(),
+            RecordingStatus::Failed => " [FAILED]".red().to_string(),
+            RecordingStatus::Incomplete => " [INCOMPLETE]".dimmed().to_string(),
+        };
+
+        let name_truncated = if self.pretty_name.len() > 40 {
+            format!("{}...", &self.pretty_name[..37])
+        } else {
+            self.pretty_name.clone()
+        };
+
+        format!(
+            "{} │ {}{}",
+            date_str.dimmed(),
+            name_truncated,
+            status_suffix
+        )
+    }
+
+    fn status_icon(&self) -> &'static str {
+        match self.status {
+            RecordingStatus::NotQueued => "○",
+            RecordingStatus::Pending => "⏳",
+            RecordingStatus::InProgress => "🔄",
+            RecordingStatus::Completed => "✓",
+            RecordingStatus::Failed => "✗",
+            RecordingStatus::Incomplete => "⚠",
+        }
+    }
+}
+
+fn parse_resolution(s: &str) -> Result<XY<u32>, String> {
+    match s.to_lowercase().as_str() {
+        "720p" => Ok(XY::new(1280, 720)),
+        "1080p" => Ok(XY::new(1920, 1080)),
+        "4k" => Ok(XY::new(3840, 2160)),
+        _ => {
+            let parts: Vec<&str> = s.split(['x', 'X']).collect();
+            if parts.len() != 2 {
+                return Err("Resolution must be WxH or preset (720p, 1080p, 4k)".into());
+            }
+            let width = parts[0].parse().map_err(|_| "Invalid width".to_string())?;
+            let height = parts[1].parse().map_err(|_| "Invalid height".to_string())?;
+            Ok(XY::new(width, height))
+        }
+    }
+}
+
+fn parse_compression(s: &str) -> Result<cap_export::mp4::ExportCompression, String> {
+    match s.to_lowercase().as_str() {
+        "maximum" => Ok(cap_export::mp4::ExportCompression::Maximum),
+        "social" => Ok(cap_export::mp4::ExportCompression::Social),
+        "web" => Ok(cap_export::mp4::ExportCompression::Web),
+        "potato" => Ok(cap_export::mp4::ExportCompression::Potato),
+        _ => Err(format!(
+            "Invalid compression: {}. Must be one of: Maximum, Social, Web, Potato",
+            s
+        )),
+    }
+}
+
+fn get_default_resolution(
+    project_path: &PathBuf,
+    studio_meta: &cap_project::StudioRecordingMeta,
+) -> Result<XY<u32>, String> {
+    let recordings = cap_rendering::ProjectRecordingsMeta::new(project_path, studio_meta)
+        .map_err(|e| format!("Failed to load project recordings: {}", e))?;
+
+    if let Some(first_segment) = recordings.segments.first() {
+        Ok(XY::new(
+            first_segment.display.width,
+            first_segment.display.height,
+        ))
+    } else {
+        Err("Recording has no display segments and cannot be exported".to_string())
+    }
+}
+
+fn run_queue_list() -> Result<(), String> {
+    let queue = ExportQueue::load().map_err(|e| format!("Failed to load queue: {}", e))?;
+    let config = CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+
+    if queue.jobs.is_empty() {
+        println!("Queue is empty.");
+        if let Some(output_dir) = config.get_output_dir() {
+            println!("Output directory: {}", output_dir.display());
+        }
+        return Ok(());
+    }
+
+    println!("Export Queue ({} jobs):", queue.jobs.len());
+    if let Some(output_dir) = config.get_output_dir() {
+        println!("Output directory: {}", output_dir.display());
+    }
+    println!();
+
+    let pending: Vec<_> = queue
+        .jobs
+        .iter()
+        .filter(|j| j.status == JobStatus::Pending)
+        .collect();
+    let completed: Vec<_> = queue
+        .jobs
+        .iter()
+        .filter(|j| j.status == JobStatus::Completed)
+        .collect();
+    let failed: Vec<_> = queue
+        .jobs
+        .iter()
+        .filter(|j| j.status == JobStatus::Failed)
+        .collect();
+    let in_progress: Vec<_> = queue
+        .jobs
+        .iter()
+        .filter(|j| j.status == JobStatus::InProgress)
+        .collect();
+
+    if !pending.is_empty() {
+        println!("Pending ({}):", pending.len());
+        for job in &pending {
+            let name = job.pretty_name.as_deref().unwrap_or("Unknown");
+            println!("  ⏳ {} ({})", name, &job.id[..8]);
+        }
+        println!();
+    }
+
+    if !in_progress.is_empty() {
+        println!("In Progress ({}):", in_progress.len());
+        for job in &in_progress {
+            let name = job.pretty_name.as_deref().unwrap_or("Unknown");
+            println!("  🔄 {} ({})", name, &job.id[..8]);
+        }
+        println!();
+    }
+
+    if !completed.is_empty() {
+        println!("Completed ({}):", completed.len());
+        for job in &completed {
+            let name = job.pretty_name.as_deref().unwrap_or("Unknown");
+            let size_info = job
+                .output_size_bytes
+                .map(|s| format!(" - {} bytes", s))
+                .unwrap_or_default();
+            println!("  ✓ {}{} ({})", name, size_info, &job.id[..8]);
+        }
+        println!();
+    }
+
+    if !failed.is_empty() {
+        println!("Failed ({}):", failed.len());
+        for job in &failed {
+            let name = job.pretty_name.as_deref().unwrap_or("Unknown");
+            let error = job.error.as_deref().unwrap_or("Unknown error");
+            println!("  ✗ {} - {} ({})", name, error, &job.id[..8]);
+        }
+        println!();
+    }
+
+    Ok(())
+}
+
+fn run_queue_remove(job_id: &str) -> Result<(), String> {
+    let mut queue = ExportQueue::load().map_err(|e| format!("Failed to load queue: {}", e))?;
+
+    let job = queue.jobs.iter().find(|j| j.id.starts_with(job_id));
+
+    if let Some(job) = job {
+        let full_id = job.id.clone();
+        let name = job
+            .pretty_name
+            .clone()
+            .unwrap_or_else(|| "Unknown".to_string());
+
+        queue.remove_job(&full_id);
+        queue
+            .save()
+            .map_err(|e| format!("Failed to save queue: {}", e))?;
+
+        println!("Removed job: {} ({})", name, full_id);
+        Ok(())
+    } else {
+        Err(format!("Job not found: {}", job_id))
+    }
+}
+
+fn run_queue_clear() -> Result<(), String> {
+    let mut queue = ExportQueue::load().map_err(|e| format!("Failed to load queue: {}", e))?;
+
+    let before = queue.jobs.len();
+
+    queue
+        .jobs
+        .retain(|j| j.status == JobStatus::Pending || j.status == JobStatus::InProgress);
+
+    let removed = before - queue.jobs.len();
+
+    queue
+        .save()
+        .map_err(|e| format!("Failed to save queue: {}", e))?;
+
+    println!(
+        "Cleared {} completed/failed jobs. {} pending jobs remain.",
+        removed,
+        queue.jobs.len()
+    );
+    Ok(())
+}
+
+fn run_config_command(command: ConfigCommands) -> Result<(), String> {
+    match command {
+        ConfigCommands::Show => {
+            let config = CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+            let config_path = config::config_file_path()
+                .map_err(|e| format!("Failed to get config path: {}", e))?;
+
+            println!("Configuration ({})", config_path.display());
+            println!();
+            println!(
+                "  recordings_dir: {}",
+                config
+                    .recordings_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| format!(
+                        "{} (default)",
+                        config.get_recordings_dir().display()
+                    ))
+            );
+            println!(
+                "  output_dir:     {}",
+                config
+                    .output_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(not set - uses recording location)".to_string())
+            );
+            println!("  default_fps:    {}", config.default_fps);
+            println!("  compression:    {}", config.default_compression);
+            println!("  format:         {}", config.default_format);
+            println!("  delete_original:{}", config.delete_original);
+        }
+        ConfigCommands::SetRecordingsDir { path } => {
+            let mut config =
+                CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+
+            if !path.exists() {
+                return Err(format!("Path does not exist: {}", path.display()));
+            }
+
+            let canonical = path
+                .canonicalize()
+                .map_err(|e| format!("Failed to resolve path: {}", e))?;
+
+            config.recordings_dir = Some(canonical.clone());
+            config
+                .save()
+                .map_err(|e| format!("Failed to save config: {}", e))?;
+
+            println!("Set recordings directory: {}", canonical.display());
+        }
+        ConfigCommands::SetOutputDir { path } => {
+            let mut config =
+                CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+
+            if !path.exists() {
+                std::fs::create_dir_all(&path)
+                    .map_err(|e| format!("Failed to create directory: {}", e))?;
+            }
+
+            let canonical = path
+                .canonicalize()
+                .map_err(|e| format!("Failed to resolve path: {}", e))?;
+
+            config.output_dir = Some(canonical.clone());
+            config
+                .save()
+                .map_err(|e| format!("Failed to save config: {}", e))?;
+
+            println!("Set output directory: {}", canonical.display());
+        }
+        ConfigCommands::SetFps { fps } => {
+            let mut config =
+                CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+            config.default_fps = fps;
+            config
+                .save()
+                .map_err(|e| format!("Failed to save config: {}", e))?;
+            println!("Set default FPS: {}", fps);
+        }
+        ConfigCommands::SetCompression { level } => {
+            parse_compression(&level)?;
+            let mut config =
+                CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+            config.default_compression = level.clone();
+            config
+                .save()
+                .map_err(|e| format!("Failed to save config: {}", e))?;
+            println!("Set default compression: {}", level);
+        }
+        ConfigCommands::SetFormat { format } => {
+            let format_lower = format.to_lowercase();
+            if format_lower != "mp4" && format_lower != "gif" {
+                return Err("Format must be 'mp4' or 'gif'".to_string());
+            }
+            let mut config =
+                CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+            config.default_format = format_lower.clone();
+            config
+                .save()
+                .map_err(|e| format!("Failed to save config: {}", e))?;
+            println!("Set default format: {}", format_lower);
+        }
+        ConfigCommands::SetDeleteOriginal { value } => {
+            let mut config =
+                CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+            config.delete_original = value;
+            config
+                .save()
+                .map_err(|e| format!("Failed to save config: {}", e))?;
+            println!("Set delete_original: {}", value);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Args)]
+struct QueueRun {
+    #[arg(long)]
+    dry_run: bool,
+
+    #[arg(long)]
+    no_caffeinate: bool,
+
+    #[arg(long)]
+    force: bool,
+
+    #[arg(long, default_value = "1048576")]
+    min_output_size: u64,
+}
+
+impl QueueRun {
+    async fn run(self) -> Result<(), String> {
+        let mut queue = ExportQueue::load().map_err(|e| format!("Failed to load queue: {}", e))?;
+
+        let pending_jobs: Vec<_> = queue.pending_jobs().cloned().collect();
+
+        if pending_jobs.is_empty() {
+            println!("No pending jobs in queue.");
+            return Ok(());
+        }
+
+        if self.dry_run {
+            println!("Dry run mode: would process {} jobs:", pending_jobs.len());
+            for (idx, job) in pending_jobs.iter().enumerate() {
+                println!("\n[{}/{}] Job {}", idx + 1, pending_jobs.len(), job.id);
+                println!("  Project: {}", job.project_path.display());
+                println!("  Status: {:?}", job.status);
+                match &job.settings {
+                    QueueExportSettings::Mp4(settings) => {
+                        println!("  Format: mp4");
+                        println!("  FPS: {}", settings.fps);
+                        println!(
+                            "  Resolution: {}x{}",
+                            settings.resolution_base.x, settings.resolution_base.y
+                        );
+                        println!("  Compression: {:?}", settings.compression);
+                        if let Some(bpp) = settings.custom_bpp {
+                            println!("  Custom BPP: {}", bpp);
+                        }
+                    }
+                    QueueExportSettings::Gif(settings) => {
+                        println!("  Format: gif");
+                        println!("  FPS: {}", settings.fps);
+                        println!(
+                            "  Resolution: {}x{}",
+                            settings.resolution_base.x, settings.resolution_base.y
+                        );
+                    }
+                }
+                if let Some(output) = &job.output_path {
+                    println!("  Output: {}", output.display());
+                }
+                if job.delete_original {
+                    println!("  Delete original: true");
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(lock) = &queue.processing_lock {
+            if !lock.is_stale() {
+                return Err(format!(
+                    "Queue is already being processed by PID {}. If this is incorrect, remove the lock and try again.",
+                    lock.pid
+                ));
+            }
+            println!("Found stale lock from PID {}, proceeding...", lock.pid);
+        }
+
+        queue.processing_lock = Some(queue::ProcessingLock::new());
+        queue
+            .save()
+            .map_err(|e| format!("Failed to save queue: {}", e))?;
+
+        #[cfg(target_os = "macos")]
+        let caffeinate_process = if !self.no_caffeinate {
+            spawn_caffeinate()
+        } else {
+            None
+        };
+
+        let mut completed_count = 0;
+        let mut failed_count = 0;
+
+        let total_jobs = pending_jobs.len();
+
+        for (idx, job) in pending_jobs.iter().enumerate() {
+            let job_number = idx + 1;
+            let job_name = job.pretty_name.as_deref().unwrap_or("Unnamed recording");
+
+            println!("\n[{}/{}] Processing: {}", job_number, total_jobs, job_name);
+            println!("  Project: {}", job.project_path.display());
+
+            let job_id = job.id.clone();
+
+            if let Err(e) = job.validate_project_exists() {
+                eprintln!("  Error: {}", e);
+                if let Some(job) = queue.find_job_mut(&job_id) {
+                    job.status = JobStatus::Failed;
+                    job.error = Some(format!("Project validation failed: {}", e));
+                    job.completed_at = Some(chrono::Utc::now());
+                }
+                queue
+                    .save()
+                    .map_err(|e| format!("Failed to save queue: {}", e))?;
+                failed_count += 1;
+                continue;
+            }
+
+            if let Some(job) = queue.find_job_mut(&job_id) {
+                job.status = JobStatus::InProgress;
+                job.started_at = Some(chrono::Utc::now());
+            }
+            queue
+                .save()
+                .map_err(|e| format!("Failed to save queue: {}", e))?;
+
+            let export_result = export_job(
+                &job.project_path,
+                &job.settings,
+                job.output_path.as_deref(),
+                job_number,
+                total_jobs,
+            )
+            .await;
+
+            match export_result {
+                Ok(output_path) => {
+                    println!();
+
+                    let output_size = match std::fs::metadata(&output_path) {
+                        Ok(m) => m.len(),
+                        Err(e) => {
+                            eprintln!("  ✗ Export completed but output file not found: {}", e);
+                            if let Some(job) = queue.find_job_mut(&job_id) {
+                                job.status = JobStatus::Failed;
+                                job.completed_at = Some(chrono::Utc::now());
+                                job.error = Some(format!("Output file not found: {}", e));
+                            }
+                            queue
+                                .save()
+                                .map_err(|e| format!("Failed to save queue: {}", e))?;
+                            failed_count += 1;
+                            continue;
+                        }
+                    };
+
+                    if output_size < self.min_output_size {
+                        eprintln!(
+                            "  ⚠ Export completed but file size ({} bytes) is below minimum ({} bytes)",
+                            output_size, self.min_output_size
+                        );
+                        eprintln!("  Skipping original deletion due to size validation failure");
+                        if let Some(job) = queue.find_job_mut(&job_id) {
+                            job.status = JobStatus::Completed;
+                            job.completed_at = Some(chrono::Utc::now());
+                            job.output_size_bytes = Some(output_size);
+                            job.error = Some(format!(
+                                "Output size {} below minimum {}",
+                                output_size, self.min_output_size
+                            ));
+                        }
+                        completed_count += 1;
+                    } else {
+                        println!("  ✓ Export completed: {}", output_path.display());
+                        println!("  Output size: {} bytes", output_size);
+
+                        let mut deleted = false;
+                        if job.delete_original {
+                            let original_size: u64 = walkdir::WalkDir::new(&job.project_path)
+                                .into_iter()
+                                .filter_map(|e| e.ok())
+                                .filter_map(|e| e.metadata().ok())
+                                .filter(|m| m.is_file())
+                                .map(|m| m.len())
+                                .sum();
+
+                            let compression = if output_size > 0 {
+                                format!(
+                                    "{:.1}x compression",
+                                    original_size as f64 / output_size as f64
+                                )
+                            } else {
+                                "unknown".to_string()
+                            };
+                            println!("  Original size: {} bytes ({})", original_size, compression);
+
+                            let should_delete = if self.force {
+                                true
+                            } else if !std::io::stdin().is_terminal() {
+                                eprintln!(
+                                    "  Warning: stdin is not interactive, skipping deletion (use --force in automation)"
+                                );
+                                false
+                            } else {
+                                print!(
+                                    "  Delete original recording at {}? [y/N]: ",
+                                    job.project_path.display()
+                                );
+                                std::io::Write::flush(&mut std::io::stdout()).unwrap();
+                                let mut input = String::new();
+                                std::io::stdin().read_line(&mut input).unwrap();
+                                input.trim().eq_ignore_ascii_case("y")
+                            };
+
+                            if should_delete {
+                                match std::fs::remove_dir_all(&job.project_path) {
+                                    Ok(_) => {
+                                        println!(
+                                            "  ✓ Deleted original: {}",
+                                            job.project_path.display()
+                                        );
+                                        deleted = true;
+                                    }
+                                    Err(e) => eprintln!("  ⚠ Failed to delete original: {}", e),
+                                }
+                            } else {
+                                println!("  Skipped deletion");
+                            }
+                        }
+
+                        if let Some(job) = queue.find_job_mut(&job_id) {
+                            job.status = JobStatus::Completed;
+                            job.completed_at = Some(chrono::Utc::now());
+                            job.output_size_bytes = Some(output_size);
+                            if deleted {
+                                job.deleted_at = Some(chrono::Utc::now());
+                            }
+                        }
+                        completed_count += 1;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("  ✗ Export failed: {}", e);
+                    if let Some(job) = queue.find_job_mut(&job_id) {
+                        job.status = JobStatus::Failed;
+                        job.error = Some(e);
+                        job.completed_at = Some(chrono::Utc::now());
+                    }
+                    failed_count += 1;
+                }
+            }
+
+            queue
+                .save()
+                .map_err(|e| format!("Failed to save queue: {}", e))?;
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(mut process) = caffeinate_process {
+            let _ = process.kill();
+        }
+
+        queue.processing_lock = None;
+        queue
+            .save()
+            .map_err(|e| format!("Failed to save queue: {}", e))?;
+
+        println!("\nQueue processing complete:");
+        println!("  Completed: {}", completed_count);
+        println!("  Failed: {}", failed_count);
+
+        Ok(())
+    }
+}
+
+async fn export_job(
+    project_path: &std::path::Path,
+    settings: &QueueExportSettings,
+    output_path: Option<&std::path::Path>,
+    job_number: usize,
+    total_jobs: usize,
+) -> Result<PathBuf, String> {
+    let force_ffmpeg_decoder = match settings {
+        QueueExportSettings::Mp4(s) => s.force_ffmpeg_decoder,
+        QueueExportSettings::Gif(_) => false,
+    };
+
+    let exporter_base = ExporterBase::builder(project_path.to_path_buf())
+        .with_force_ffmpeg_decoder(force_ffmpeg_decoder)
+        .build()
+        .await
+        .map_err(|e| format!("Failed to build exporter: {}", e))?;
+
+    let exporter_output_path = match settings {
+        QueueExportSettings::Mp4(mp4_settings) => {
+            let total_frames = exporter_base.total_frames(mp4_settings.fps);
+            let mut stdout = std::io::stdout();
+
+            mp4_settings
+                .export(exporter_base, move |frame_num| {
+                    let percentage = if total_frames > 0 {
+                        (frame_num as f64 / total_frames as f64 * 100.0) as u32
+                    } else {
+                        0
+                    };
+
+                    print!(
+                        "\r[{}/{}] Exporting - frame {}/{} ({}%)",
+                        job_number, total_jobs, frame_num, total_frames, percentage
+                    );
+                    stdout.flush().unwrap();
+                    true
+                })
+                .await
+                .map_err(|e| format!("MP4 export failed: {}", e))?
+        }
+        QueueExportSettings::Gif(gif_settings) => {
+            let total_frames = exporter_base.total_frames(gif_settings.fps);
+            let mut stdout = std::io::stdout();
+
+            gif_settings
+                .export(exporter_base, move |frame_num| {
+                    let percentage = if total_frames > 0 {
+                        (frame_num as f64 / total_frames as f64 * 100.0) as u32
+                    } else {
+                        0
+                    };
+
+                    print!(
+                        "\r[{}/{}] Exporting - frame {}/{} ({}%)",
+                        job_number, total_jobs, frame_num, total_frames, percentage
+                    );
+                    stdout.flush().unwrap();
+                    true
+                })
+                .await
+                .map_err(|e| format!("GIF export failed: {}", e))?
+        }
+    };
+
+    if let Some(custom_output) = output_path {
+        let mut final_output = custom_output.to_path_buf();
+        match settings {
+            QueueExportSettings::Mp4(_) => {
+                if final_output.extension() != Some(std::ffi::OsStr::new("mp4")) {
+                    final_output.set_extension("mp4");
+                }
+            }
+            QueueExportSettings::Gif(_) => {
+                if final_output.extension() != Some(std::ffi::OsStr::new("gif")) {
+                    final_output.set_extension("gif");
+                }
+            }
+        }
+
+        if let Some(parent) = final_output.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory: {}", e))?;
+        }
+
+        std::fs::copy(&exporter_output_path, &final_output)
+            .map_err(|e| format!("Failed to copy to custom output path: {}", e))?;
+
+        Ok(final_output)
+    } else {
+        Ok(exporter_output_path)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_caffeinate() -> Option<std::process::Child> {
+    std::process::Command::new("caffeinate")
+        .args(["-i"])
+        .spawn()
+        .ok()
 }
 
 #[tokio::main]
@@ -72,6 +1282,44 @@ async fn main() -> Result<(), String> {
         Commands::Export(e) => {
             if let Err(e) = e.run().await {
                 eprint!("Export failed: {e}")
+            }
+        }
+        Commands::Queue(QueueArgs { command }) => match command {
+            QueueCommands::Add(add) => {
+                if let Err(e) = add.run() {
+                    eprintln!("Failed to add to queue: {e}");
+                    std::process::exit(1);
+                }
+            }
+            QueueCommands::List => {
+                if let Err(e) = run_queue_list() {
+                    eprintln!("Failed to list queue: {e}");
+                    std::process::exit(1);
+                }
+            }
+            QueueCommands::Run(run) => {
+                if let Err(e) = run.run().await {
+                    eprintln!("Failed to run queue: {e}");
+                    std::process::exit(1);
+                }
+            }
+            QueueCommands::Remove(remove) => {
+                if let Err(e) = run_queue_remove(&remove.job_id) {
+                    eprintln!("Failed to remove job: {e}");
+                    std::process::exit(1);
+                }
+            }
+            QueueCommands::Clear => {
+                if let Err(e) = run_queue_clear() {
+                    eprintln!("Failed to clear queue: {e}");
+                    std::process::exit(1);
+                }
+            }
+        },
+        Commands::Config(ConfigArgs { command }) => {
+            if let Err(e) = run_config_command(command) {
+                eprintln!("Config error: {e}");
+                std::process::exit(1);
             }
         }
         Commands::Record(RecordArgs { command, args }) => match command {

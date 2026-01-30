@@ -6,12 +6,12 @@ use cap_project::XY;
 use cap_rendering::{ProjectUniforms, RenderSegment, RenderedFrame};
 use futures::FutureExt;
 use image::ImageBuffer;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::{path::PathBuf, time::Duration};
 use tracing::{info, trace, warn};
 
-#[derive(Deserialize, Type, Clone, Copy, Debug)]
+#[derive(Deserialize, Serialize, Type, Clone, Copy, Debug)]
 pub enum ExportCompression {
     Maximum,
     Social,
@@ -30,7 +30,7 @@ impl ExportCompression {
     }
 }
 
-#[derive(Deserialize, Type, Clone, Copy, Debug)]
+#[derive(Deserialize, Serialize, Type, Clone, Copy, Debug)]
 pub struct Mp4ExportSettings {
     pub fps: u32,
     pub resolution_base: XY<u32>,

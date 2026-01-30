@@ -23,6 +23,12 @@ ffmpeg = { workspace = true }
 tracing.workspace = true
 tracing-subscriber = "0.3.19"
 flume.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5.0"
+walkdir = "2.5"
+inquire = "0.7"
+colored = "2.1"
+indicatif = "0.17"
 workspace-hack = { version = "0.1", path = "../../crates/workspace-hack" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
