@@ -99,6 +99,7 @@ impl InterpolatedScene {
                             | (SceneMode::HideCamera, SceneMode::HideCamera)
                             | (SceneMode::SplitScreenLeft, SceneMode::SplitScreenLeft)
                             | (SceneMode::SplitScreenRight, SceneMode::SplitScreenRight)
+                            | (SceneMode::HideScreen, SceneMode::HideScreen)
                     );
                     if gap < MIN_GAP_FOR_TRANSITION && same_mode {
                         // Small gap between same modes, no transition needed
@@ -117,7 +118,6 @@ impl InterpolatedScene {
                 if let Some(next_seg) = cursor.next_segment() {
                     let gap = next_seg.start - segment.end;
 
-                    // For small gaps between same-mode segments, don't transition
                     let same_mode = matches!(
                         (&segment.mode, &next_seg.mode),
                         (SceneMode::CameraOnly, SceneMode::CameraOnly)
@@ -125,6 +125,7 @@ impl InterpolatedScene {
                             | (SceneMode::HideCamera, SceneMode::HideCamera)
                             | (SceneMode::SplitScreenLeft, SceneMode::SplitScreenLeft)
                             | (SceneMode::SplitScreenRight, SceneMode::SplitScreenRight)
+                            | (SceneMode::HideScreen, SceneMode::HideScreen)
                     );
                     if gap < MIN_GAP_FOR_TRANSITION && same_mode {
                         // Keep the current mode without transitioning
@@ -167,7 +168,6 @@ impl InterpolatedScene {
             if let Some(prev_seg) = cursor.prev_segment {
                 let gap = next_segment.start - prev_seg.end;
 
-                // For small gaps between same-mode segments, stay in that mode
                 let same_mode = matches!(
                     (&prev_seg.mode, &next_segment.mode),
                     (SceneMode::CameraOnly, SceneMode::CameraOnly)
@@ -175,6 +175,7 @@ impl InterpolatedScene {
                         | (SceneMode::HideCamera, SceneMode::HideCamera)
                         | (SceneMode::SplitScreenLeft, SceneMode::SplitScreenLeft)
                         | (SceneMode::SplitScreenRight, SceneMode::SplitScreenRight)
+                        | (SceneMode::HideScreen, SceneMode::HideScreen)
                 );
                 if gap < MIN_GAP_FOR_TRANSITION && same_mode {
                     (prev_seg.mode, prev_seg.mode, 1.0)
@@ -296,6 +297,7 @@ impl InterpolatedScene {
             SceneMode::HideCamera => (0.0, 1.0, 1.0),
             SceneMode::SplitScreenLeft => (1.0, 1.0, 1.0),
             SceneMode::SplitScreenRight => (1.0, 1.0, 1.0),
+            SceneMode::HideScreen => (1.0, 0.0, 1.0),
         }
     }
 
@@ -336,12 +338,12 @@ impl InterpolatedScene {
     pub fn split_camera_x_ratio(&self) -> f64 {
         let start_x = match self.from_mode {
             SceneMode::SplitScreenLeft => 0.0,
-            SceneMode::SplitScreenRight => 0.6,
+            SceneMode::SplitScreenRight => 0.5,
             _ => 0.0,
         };
         let end_x = match self.to_mode {
             SceneMode::SplitScreenLeft => 0.0,
-            SceneMode::SplitScreenRight => 0.6,
+            SceneMode::SplitScreenRight => 0.5,
             _ => 0.0,
         };
         Self::lerp(start_x, end_x, self.transition_progress)
@@ -349,12 +351,12 @@ impl InterpolatedScene {
 
     pub fn split_display_x_ratio(&self) -> f64 {
         let start_x = match self.from_mode {
-            SceneMode::SplitScreenLeft => 0.4,
+            SceneMode::SplitScreenLeft => 0.5,
             SceneMode::SplitScreenRight => 0.0,
             _ => 0.0,
         };
         let end_x = match self.to_mode {
-            SceneMode::SplitScreenLeft => 0.4,
+            SceneMode::SplitScreenLeft => 0.5,
             SceneMode::SplitScreenRight => 0.0,
             _ => 0.0,
         };
@@ -491,7 +493,7 @@ mod tests {
         );
 
         assert!((left.split_camera_x_ratio() - 0.0).abs() < 0.001);
-        assert!((right.split_camera_x_ratio() - 0.6).abs() < 0.001);
+        assert!((right.split_camera_x_ratio() - 0.5).abs() < 0.001);
     }
 
     #[test]
@@ -504,8 +506,8 @@ mod tests {
             make_scene(SceneMode::SplitScreenLeft, SceneMode::SplitScreenRight, 1.0);
 
         assert!((left_to_right_start.split_camera_x_ratio() - 0.0).abs() < 0.001);
-        assert!((left_to_right_mid.split_camera_x_ratio() - 0.3).abs() < 0.001);
-        assert!((left_to_right_end.split_camera_x_ratio() - 0.6).abs() < 0.001);
+        assert!((left_to_right_mid.split_camera_x_ratio() - 0.25).abs() < 0.001);
+        assert!((left_to_right_end.split_camera_x_ratio() - 0.5).abs() < 0.001);
     }
 
     #[test]
@@ -517,7 +519,7 @@ mod tests {
             1.0,
         );
 
-        assert!((left.split_display_x_ratio() - 0.4).abs() < 0.001);
+        assert!((left.split_display_x_ratio() - 0.5).abs() < 0.001);
         assert!((right.split_display_x_ratio() - 0.0).abs() < 0.001);
     }
 
@@ -530,8 +532,8 @@ mod tests {
         let left_to_right_end =
             make_scene(SceneMode::SplitScreenLeft, SceneMode::SplitScreenRight, 1.0);
 
-        assert!((left_to_right_start.split_display_x_ratio() - 0.4).abs() < 0.001);
-        assert!((left_to_right_mid.split_display_x_ratio() - 0.2).abs() < 0.001);
+        assert!((left_to_right_start.split_display_x_ratio() - 0.5).abs() < 0.001);
+        assert!((left_to_right_mid.split_display_x_ratio() - 0.25).abs() < 0.001);
         assert!((left_to_right_end.split_display_x_ratio() - 0.0).abs() < 0.001);
     }
 
