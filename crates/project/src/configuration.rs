@@ -306,6 +306,10 @@ pub struct Camera {
     pub rounding_type: CornerStyle,
     #[serde(default = "Camera::default_scale_during_zoom")]
     pub scale_during_zoom: f32,
+    #[serde(default = "Camera::default_crop")]
+    pub crop_top: f32,
+    #[serde(default = "Camera::default_crop")]
+    pub crop_bottom: f32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Type, Default)]
@@ -328,6 +332,10 @@ impl Camera {
     fn default_scale_during_zoom() -> f32 {
         0.7
     }
+
+    fn default_crop() -> f32 {
+        0.1
+    }
 }
 
 impl Default for Camera {
@@ -348,6 +356,8 @@ impl Default for Camera {
             shape: CameraShape::Square,
             rounding_type: CornerStyle::default(),
             scale_during_zoom: Self::default_scale_during_zoom(),
+            crop_top: 0.1,
+            crop_bottom: 0.1,
         }
     }
 }
@@ -694,6 +704,30 @@ impl MaskSegment {
     }
 }
 
+#[derive(Type, Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextScalarKeyframe {
+    pub time: f64,
+    pub value: f64,
+}
+
+#[derive(Type, Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextVectorKeyframe {
+    pub time: f64,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Type, Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TextKeyframes {
+    #[serde(default)]
+    pub position: Vec<TextVectorKeyframe>,
+    #[serde(default)]
+    pub opacity: Vec<TextScalarKeyframe>,
+}
+
 #[derive(Type, Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TextSegment {
@@ -719,6 +753,8 @@ pub struct TextSegment {
     pub color: String,
     #[serde(default = "TextSegment::default_fade_duration")]
     pub fade_duration: f64,
+    #[serde(default)]
+    pub keyframes: TextKeyframes,
 }
 
 impl TextSegment {
@@ -766,6 +802,8 @@ pub enum SceneMode {
     Default,
     CameraOnly,
     HideCamera,
+    SplitScreenLeft,
+    SplitScreenRight,
 }
 
 #[derive(Type, Serialize, Deserialize, Clone, Debug)]
@@ -775,6 +813,44 @@ pub struct SceneSegment {
     pub end: f64,
     #[serde(default)]
     pub mode: SceneMode,
+}
+
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum OverlayType {
+    #[default]
+    Split,
+    FullScreen,
+}
+
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum OverlayItemStyle {
+    #[default]
+    Title,
+    Bullet,
+    Numbered,
+}
+
+#[derive(Type, Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlayItem {
+    #[serde(default)]
+    pub delay: f64,
+    pub content: String,
+    #[serde(default)]
+    pub style: OverlayItemStyle,
+}
+
+#[derive(Type, Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct OverlaySegment {
+    pub start: f64,
+    pub end: f64,
+    #[serde(default)]
+    pub overlay_type: OverlayType,
+    #[serde(default)]
+    pub items: Vec<OverlayItem>,
 }
 
 #[derive(Type, Serialize, Deserialize, Clone, Debug)]
@@ -788,6 +864,8 @@ pub struct TimelineConfiguration {
     pub mask_segments: Vec<MaskSegment>,
     #[serde(default)]
     pub text_segments: Vec<TextSegment>,
+    #[serde(default)]
+    pub overlay_segments: Vec<OverlaySegment>,
 }
 
 impl TimelineConfiguration {

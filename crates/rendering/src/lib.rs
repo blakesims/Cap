@@ -32,6 +32,7 @@ mod frame_pipeline;
 pub mod iosurface_texture;
 mod layers;
 mod mask;
+mod overlay;
 mod project_recordings;
 mod scene;
 pub mod spring_mass_damper;
@@ -46,6 +47,7 @@ pub use frame_pipeline::RenderedFrame;
 pub use project_recordings::{ProjectRecordingsMeta, SegmentRecordings, Video};
 
 use mask::interpolate_masks;
+pub use overlay::{generate_scene_segments, generate_text_segments, merge_with_existing, validate_overlay_items, OverlayWarning};
 use scene::*;
 use text::{PreparedText, prepare_texts};
 use zoom::*;
@@ -664,6 +666,7 @@ pub struct ProjectUniforms {
     display: CompositeVideoFrameUniforms,
     camera: Option<CompositeVideoFrameUniforms>,
     camera_only: Option<CompositeVideoFrameUniforms>,
+    split_camera: Option<CompositeVideoFrameUniforms>,
     interpolated_cursor: Option<InterpolatedCursorPosition>,
     pub prev_cursor: Option<InterpolatedCursorPosition>,
     pub project: ProjectConfiguration,
@@ -1353,11 +1356,23 @@ impl ProjectUniforms {
             .map(|t| t.zoom_segments.as_slice())
             .unwrap_or(&[]);
 
-        let scene_segments = project
+        let (resolved_scene_segments, resolved_text_segments) = project
             .timeline
             .as_ref()
-            .map(|t| t.scene_segments.as_slice())
-            .unwrap_or(&[]);
+            .map(|timeline| {
+                let overlay_scenes = overlay::generate_scene_segments(&timeline.overlay_segments);
+                let (overlay_texts, _warnings) =
+                    overlay::generate_text_segments(&timeline.overlay_segments);
+                overlay::merge_with_existing(
+                    &timeline.scene_segments,
+                    &timeline.text_segments,
+                    overlay_scenes,
+                    overlay_texts,
+                )
+            })
+            .unwrap_or_default();
+
+        let scene_segments = resolved_scene_segments.as_slice();
 
         let zoom_focus = zoom_focus_interpolator.interpolate(current_recording_time);
 
@@ -1403,8 +1418,23 @@ impl ProjectUniforms {
                 (crop.position.y + crop.size.y) as f64,
             ));
 
-            let display_offset = Self::display_offset(options, project, resolution_base);
-            let display_size = Self::display_size(options, project, resolution_base);
+            let has_camera = options.camera_size.is_some() && !project.camera.hide;
+            let (display_offset, display_size) = if scene.is_transitioning_split_screen()
+                && has_camera
+            {
+                let display_x_ratio = scene.split_display_x_ratio();
+                let display_width = output_size.x * 0.6;
+                let display_x = display_x_ratio * output_size.x;
+
+                let split_offset = Coord::<FrameSpace>::new(XY::new(display_x, 0.0));
+                let split_size = Coord::<FrameSpace>::new(XY::new(display_width, output_size.y));
+
+                (split_offset, split_size)
+            } else {
+                let offset = Self::display_offset(options, project, resolution_base);
+                let size = Self::display_size(options, project, resolution_base);
+                (offset, size)
+            };
 
             let (start, end) =
                 Self::display_bounds(&zoom, display_offset, display_size, output_size);
@@ -1591,15 +1621,19 @@ impl ProjectUniforms {
                     normalized_screen_motion,
                 );
 
+                let fixed_crop_top = frame_size[1] * project.camera.crop_top;
+                let fixed_crop_bottom = frame_size[1] * project.camera.crop_bottom;
+                let cropped_height = frame_size[1] - fixed_crop_top - fixed_crop_bottom;
+
                 let crop_bounds = match project.camera.shape {
-                    CameraShape::Source => [0.0, 0.0, frame_size[0], frame_size[1]],
+                    CameraShape::Source => [0.0, fixed_crop_top, frame_size[0], frame_size[1] - fixed_crop_bottom],
                     CameraShape::Square => {
-                        if frame_size[0] > frame_size[1] {
-                            let offset = (frame_size[0] - frame_size[1]) / 2.0;
-                            [offset, 0.0, frame_size[0] - offset, frame_size[1]]
+                        if frame_size[0] > cropped_height {
+                            let offset = (frame_size[0] - cropped_height) / 2.0;
+                            [offset, fixed_crop_top, frame_size[0] - offset, frame_size[1] - fixed_crop_bottom]
                         } else {
-                            let offset = (frame_size[1] - frame_size[0]) / 2.0;
-                            [0.0, offset, frame_size[0], frame_size[1] - offset]
+                            let extra_crop = (cropped_height - frame_size[0]) / 2.0;
+                            [0.0, fixed_crop_top + extra_crop, frame_size[0], frame_size[1] - fixed_crop_bottom - extra_crop]
                         }
                     }
                 };
@@ -1654,8 +1688,6 @@ impl ProjectUniforms {
             .map(|camera_size| {
                 let output_size = [output_size.0 as f32, output_size.1 as f32];
                 let frame_size = [camera_size.x as f32, camera_size.y as f32];
-
-                let aspect = frame_size[0] / frame_size[1];
                 let output_aspect = output_size[0] / output_size[1];
 
                 let zoom_factor = scene.camera_only_zoom as f32;
@@ -1673,19 +1705,19 @@ impl ProjectUniforms {
                     position[1] + size[1],
                 ];
 
-                // In camera-only mode, we ignore the camera shape setting (Square/Source)
-                // and just apply the minimum crop needed to fill the output aspect ratio.
-                // This prevents excessive zooming when shape is set to Square.
-                let crop_bounds = if aspect > output_aspect {
-                    // Camera is wider than output - crop left and right
-                    let visible_width = frame_size[1] * output_aspect;
+                let fixed_crop_top = frame_size[1] * project.camera.crop_top;
+                let fixed_crop_bottom = frame_size[1] * project.camera.crop_bottom;
+                let cropped_height = frame_size[1] - fixed_crop_top - fixed_crop_bottom;
+                let cropped_aspect = frame_size[0] / cropped_height;
+
+                let crop_bounds = if cropped_aspect > output_aspect {
+                    let visible_width = cropped_height * output_aspect;
                     let crop_x = (frame_size[0] - visible_width) / 2.0;
-                    [crop_x, 0.0, frame_size[0] - crop_x, frame_size[1]]
+                    [crop_x, fixed_crop_top, frame_size[0] - crop_x, frame_size[1] - fixed_crop_bottom]
                 } else {
-                    // Camera is taller than output - crop top and bottom
                     let visible_height = frame_size[0] / output_aspect;
-                    let crop_y = (frame_size[1] - visible_height) / 2.0;
-                    [0.0, crop_y, frame_size[0], frame_size[1] - crop_y]
+                    let extra_crop_y = (cropped_height - visible_height) / 2.0;
+                    [0.0, fixed_crop_top + extra_crop_y, frame_size[0], frame_size[1] - fixed_crop_bottom - extra_crop_y]
                 };
 
                 let camera_only_blur =
@@ -1732,6 +1764,82 @@ impl ProjectUniforms {
                 }
             });
 
+        let split_camera = options
+            .camera_size
+            .filter(|_| !project.camera.hide && scene.is_transitioning_split_screen())
+            .map(|camera_size| {
+                let output_size = [output_size.0 as f32, output_size.1 as f32];
+                let frame_size = [camera_size.x as f32, camera_size.y as f32];
+
+                let camera_width = output_size[0] * 0.4;
+                let camera_height = output_size[1];
+                let camera_x = scene.split_camera_x_ratio() as f32 * output_size[0];
+
+                let target_bounds = [camera_x, 0.0, camera_x + camera_width, camera_height];
+
+                let fixed_crop_top = frame_size[1] * project.camera.crop_top;
+                let fixed_crop_bottom = frame_size[1] * project.camera.crop_bottom;
+                let cropped_height = frame_size[1] - fixed_crop_top - fixed_crop_bottom;
+
+                let target_aspect = camera_width / camera_height;
+                let cropped_aspect = frame_size[0] / cropped_height;
+
+                let crop_bounds = if cropped_aspect > target_aspect {
+                    let visible_width = cropped_height * target_aspect;
+                    let crop_x = (frame_size[0] - visible_width) / 2.0;
+                    [
+                        crop_x,
+                        fixed_crop_top,
+                        frame_size[0] - crop_x,
+                        frame_size[1] - fixed_crop_bottom,
+                    ]
+                } else {
+                    let visible_height = frame_size[0] / target_aspect;
+                    let extra_crop_y = (cropped_height - visible_height) / 2.0;
+                    [
+                        0.0,
+                        fixed_crop_top + extra_crop_y,
+                        frame_size[0],
+                        frame_size[1] - fixed_crop_bottom - extra_crop_y,
+                    ]
+                };
+
+                CompositeVideoFrameUniforms {
+                    output_size,
+                    frame_size,
+                    crop_bounds,
+                    target_bounds,
+                    target_size: [camera_width, camera_height],
+                    rounding_px: 0.0,
+                    rounding_type: rounding_type_value(project.camera.rounding_type),
+                    mirror_x: if project.camera.mirror { 1.0 } else { 0.0 },
+                    motion_blur_vector: [0.0; 2],
+                    motion_blur_zoom_center: [0.0; 2],
+                    motion_blur_params: [0.0; 4],
+                    shadow: project.camera.shadow,
+                    shadow_size: project
+                        .camera
+                        .advanced_shadow
+                        .as_ref()
+                        .map_or(50.0, |s| s.size),
+                    shadow_opacity: project
+                        .camera
+                        .advanced_shadow
+                        .as_ref()
+                        .map_or(18.0, |s| s.opacity),
+                    shadow_blur: project
+                        .camera
+                        .advanced_shadow
+                        .as_ref()
+                        .map_or(50.0, |s| s.blur),
+                    opacity: scene.split_camera_transition_opacity() as f32,
+                    border_enabled: 0.0,
+                    border_width: 0.0,
+                    _padding1: [0.0; 4],
+                    border_color: [0.0, 0.0, 0.0, 0.0],
+                }
+            });
+
         let masks = project
             .timeline
             .as_ref()
@@ -1744,18 +1852,12 @@ impl ProjectUniforms {
             })
             .unwrap_or_default();
 
-        let texts = project
-            .timeline
-            .as_ref()
-            .map(|timeline| {
-                prepare_texts(
-                    XY::new(output_size.0, output_size.1),
-                    frame_time as f64,
-                    &timeline.text_segments,
-                    &project.hidden_text_segments,
-                )
-            })
-            .unwrap_or_default();
+        let texts = prepare_texts(
+            XY::new(output_size.0, output_size.1),
+            frame_time as f64,
+            &resolved_text_segments,
+            &project.hidden_text_segments,
+        );
 
         Self {
             output_size,
@@ -1764,6 +1866,7 @@ impl ProjectUniforms {
             display,
             camera,
             camera_only,
+            split_camera,
             project: project.clone(),
             zoom,
             scene,
@@ -1884,6 +1987,7 @@ pub struct RendererLayers {
     cursor: CursorLayer,
     camera: CameraLayer,
     camera_only: CameraLayer,
+    split_camera: CameraLayer,
     mask: MaskLayer,
     text: TextLayer,
     captions: CaptionsLayer,
@@ -1906,6 +2010,7 @@ impl RendererLayers {
             cursor: CursorLayer::new(device),
             camera: CameraLayer::new(device),
             camera_only: CameraLayer::new(device),
+            split_camera: CameraLayer::new(device),
             mask: MaskLayer::new(device),
             text: TextLayer::new(device, queue),
             captions: CaptionsLayer::new(device, queue),
@@ -1932,6 +2037,8 @@ impl RendererLayers {
         if let (Some(cw), Some(ch)) = (camera_width, camera_height) {
             self.camera.prepare_for_video_dimensions(device, cw, ch);
             self.camera_only
+                .prepare_for_video_dimensions(device, cw, ch);
+            self.split_camera
                 .prepare_for_video_dimensions(device, cw, ch);
         }
     }
@@ -1996,6 +2103,18 @@ impl RendererLayers {
             }),
         );
 
+        self.split_camera.prepare(
+            &constants.device,
+            &constants.queue,
+            uniforms.split_camera,
+            constants.options.camera_size.and_then(|size| {
+                segment_frames
+                    .camera_frame
+                    .as_ref()
+                    .map(|frame| (size, frame, segment_frames.recording_time))
+            }),
+        );
+
         self.text.prepare(
             &constants.device,
             &constants.queue,
@@ -2043,6 +2162,7 @@ impl RendererLayers {
         self.display.copy_to_texture(encoder);
         self.camera.copy_to_texture(encoder);
         self.camera_only.copy_to_texture(encoder);
+        self.split_camera.copy_to_texture(encoder);
 
         {
             let mut pass = render_pass!(
@@ -2060,7 +2180,8 @@ impl RendererLayers {
             session.swap_textures();
         }
 
-        let should_render = uniforms.scene.should_render_screen();
+        let should_render =
+            uniforms.scene.should_render_screen() && !uniforms.scene.is_split_screen();
 
         if should_render {
             let mut pass = render_pass!(session.current_texture_view(), wgpu::LoadOp::Load);
@@ -2076,6 +2197,11 @@ impl RendererLayers {
         if uniforms.scene.is_transitioning_camera_only() {
             let mut pass = render_pass!(session.current_texture_view(), wgpu::LoadOp::Load);
             self.camera_only.render(&mut pass);
+        }
+
+        if uniforms.scene.is_transitioning_split_screen() {
+            let mut pass = render_pass!(session.current_texture_view(), wgpu::LoadOp::Load);
+            self.split_camera.render(&mut pass);
         }
 
         // Also render regular camera overlay during transitions when its opacity > 0
