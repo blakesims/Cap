@@ -9,7 +9,7 @@ use ffmpeg::{
     frame,
     threading::Config,
 };
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use crate::base::EncoderBase;
 
@@ -130,12 +130,17 @@ impl H264EncoderBuilder {
                 Ok(encoder) => {
                     let is_hardware = matches!(
                         codec_name.as_str(),
-                        "h264_videotoolbox" | "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_mf"
+                        "h264_videotoolbox"
+                            | "h264_nvenc"
+                            | "h264_qsv"
+                            | "h264_amf"
+                            | "h264_mf"
+                            | "h264_vaapi"
                     );
                     let fps =
                         input_config.frame_rate.0 as f32 / input_config.frame_rate.1.max(1) as f32;
                     if is_hardware {
-                        debug!(
+                        info!(
                             encoder = %codec_name,
                             width = input_config.width,
                             height = input_config.height,
@@ -620,7 +625,7 @@ fn get_encoder_priority(config: &VideoInfo, preset: H264Preset) -> &'static [&'s
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        &["libx264"]
+        &["h264_vaapi", "libx264"]
     }
 }
 
@@ -678,6 +683,11 @@ fn get_codec_and_options(
                 options.set("hw_encoding", "true");
                 options.set("scenario", "4");
                 options.set("quality", "1");
+                options.set("g", &keyframe_interval_str);
+            }
+            "h264_vaapi" => {
+                options.set("rc_mode", "VBR");
+                options.set("quality", "20");
                 options.set("g", &keyframe_interval_str);
             }
             "libx264" => {
