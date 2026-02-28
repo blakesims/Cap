@@ -57,7 +57,9 @@ impl Mp4ExportSettings {
         let meta = &base.studio_meta;
 
         info!("Exporting mp4 with settings: {:?}", &self);
-        info!("Expected to render {} frames", base.total_frames(self.fps));
+        let total_frames = base.total_frames(self.fps);
+        let recording_duration_secs = if self.fps > 0 { total_frames as f64 / self.fps as f64 } else { 0.0 };
+        info!("Expected to render {} frames ({:.1}s)", total_frames, recording_duration_secs);
 
         let (tx_image_data, mut video_rx) = tokio::sync::mpsc::channel::<(RenderedFrame, u32)>(8);
         let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<MP4Input>(8);
@@ -142,8 +144,13 @@ impl Mp4ExportSettings {
                 let mut consecutive_timeouts = 0u32;
                 const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 
+                let initial_timeout_secs = {
+                    let precompute_budget = (recording_duration_secs * 0.5).ceil() as u64;
+                    precompute_budget.max(120)
+                };
+
                 loop {
-                    let timeout_secs = if frame_count == 0 { 120 } else { 90 };
+                    let timeout_secs = if frame_count == 0 { initial_timeout_secs } else { 90 };
                     let (frame, frame_number) = match tokio::time::timeout(
                         Duration::from_secs(timeout_secs),
                         video_rx.recv(),

@@ -473,16 +473,11 @@ pub fn concatenate_m4s_segments_with_init(
     let hls_manifest = segment_dir.join("master.m3u8");
 
     if hls_manifest.exists() {
-        tracing::info!(
-            "Using HLS manifest for remux: {}",
-            hls_manifest.display()
-        );
+        tracing::info!("Using HLS manifest for remux: {}", hls_manifest.display());
         return remux_from_hls(&hls_manifest, output);
     }
 
-    tracing::info!(
-        "HLS manifest not found, falling back to byte concatenation"
-    );
+    tracing::info!("HLS manifest not found, falling back to byte concatenation");
 
     let combined_path = output.with_extension("combined_fmp4.mp4");
 

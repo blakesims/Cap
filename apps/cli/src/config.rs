@@ -10,6 +10,8 @@ use std::{
 pub struct CliConfig {
     pub recordings_dir: Option<PathBuf>,
     pub output_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub transcripts_dir: Option<PathBuf>,
     pub default_fps: u32,
     pub default_compression: String,
     pub default_format: String,
@@ -21,10 +23,11 @@ impl Default for CliConfig {
         Self {
             recordings_dir: None,
             output_dir: None,
+            transcripts_dir: None,
             default_fps: 30,
             default_compression: "Potato".to_string(),
             default_format: "mp4".to_string(),
-            delete_original: false,
+            delete_original: true,
         }
     }
 }
@@ -71,14 +74,34 @@ impl CliConfig {
 
     pub fn get_recordings_dir(&self) -> PathBuf {
         self.recordings_dir.clone().unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap()
-                .join("Library/Application Support/so.cap.desktop.dev/recordings")
+            #[cfg(target_os = "macos")]
+            {
+                dirs::home_dir()
+                    .unwrap()
+                    .join("Library/Application Support/so.cap.desktop.dev/recordings")
+            }
+            #[cfg(target_os = "linux")]
+            {
+                dirs::home_dir()
+                    .unwrap()
+                    .join(".local/share/cap/recordings")
+            }
+            #[cfg(target_os = "windows")]
+            {
+                dirs::data_local_dir()
+                    .unwrap()
+                    .join("so.cap.desktop.dev")
+                    .join("recordings")
+            }
         })
     }
 
     pub fn get_output_dir(&self) -> Option<PathBuf> {
         self.output_dir.clone()
+    }
+
+    pub fn get_transcripts_dir(&self) -> Option<PathBuf> {
+        self.transcripts_dir.clone()
     }
 }
 

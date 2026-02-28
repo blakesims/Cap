@@ -87,6 +87,11 @@ pnpm tauri:build                 # Build desktop app (release)
 - **Icons**: Auto-imported in desktop app; do not import manually
 - **Regeneration**: These files update automatically when Rust types change
 
+### Rust / Cargo Target Directory
+- The workspace uses a **shared target directory** at `/Users/blake/repos/cap/target-shared` (configured in the root `/.cargo/config.toml`), NOT the default `./target/`.
+- Rust binaries are at `/Users/blake/repos/cap/target-shared/release/<name>` (release) or `/Users/blake/repos/cap/target-shared/debug/<name>` (debug).
+- The `cap` CLI is symlinked: `~/.local/bin/cap` → `/Users/blake/repos/cap/target-shared/debug/cap`. A plain `cargo build -p cap` updates it in place — no copy step needed.
+
 ### Common Development Pain Points
 - **Node Version**: Must use Node 20 (specified in package.json engines)
 - **PNPM Version**: Locked to 10.5.2 for consistency

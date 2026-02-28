@@ -1,8 +1,10 @@
 pub mod config;
 pub mod queue;
+#[cfg(not(target_os = "linux"))]
 mod record;
 
 use std::{
+    collections::HashMap,
     io::{IsTerminal, Write, stdout},
     path::PathBuf,
 };
@@ -12,6 +14,7 @@ use cap_project::{RecordingMeta, XY};
 use clap::{Args, Parser, Subcommand};
 use config::CliConfig;
 use queue::{ExportJob, ExportQueue, JobStatus, QueueExportSettings};
+#[cfg(not(target_os = "linux"))]
 use record::RecordStart;
 use serde_json::json;
 use tracing::*;
@@ -27,17 +30,19 @@ struct Cli {
 enum Commands {
     /// Export a '.cap' project to an mp4 file
     Export(Export),
-    /// Start a recording or list available capture targets and devices
+    #[cfg(not(target_os = "linux"))]
     Record(RecordArgs),
     /// Manage export queue
     Queue(QueueArgs),
     /// Configure CLI defaults
     Config(ConfigArgs),
+    /// Show recording vs export sync status
+    Sync(SyncArgs),
 }
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
-// #[command(flatten_help = true)]
 struct RecordArgs {
     #[command(subcommand)]
     command: Option<RecordCommands>,
@@ -46,15 +51,12 @@ struct RecordArgs {
     args: RecordStart,
 }
 
+#[cfg(not(target_os = "linux"))]
 #[derive(Subcommand)]
 enum RecordCommands {
-    /// List screens available for capturing
     Screens,
-    /// List windows available for capturing
     Windows,
-    /// List cameras available for capturing
     Cameras,
-    // Mics,
 }
 
 #[derive(Args)]
@@ -99,6 +101,8 @@ enum ConfigCommands {
     SetFormat { format: String },
     /// Set whether to delete originals by default
     SetDeleteOriginal { value: bool },
+    /// Set transcripts directory for sync command
+    SetTranscriptsDir { path: PathBuf },
 }
 
 #[derive(Args)]
@@ -1376,6 +1380,14 @@ fn run_config_command(command: ConfigCommands) -> Result<(), String> {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "(not set - uses recording location)".to_string())
             );
+            println!(
+                "  transcripts_dir:{}",
+                config
+                    .transcripts_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(not set)".to_string())
+            );
             println!("  default_fps:    {}", config.default_fps);
             println!("  compression:    {}", config.default_compression);
             println!("  format:         {}", config.default_format);
@@ -1460,6 +1472,25 @@ fn run_config_command(command: ConfigCommands) -> Result<(), String> {
                 .save()
                 .map_err(|e| format!("Failed to save config: {}", e))?;
             println!("Set delete_original: {}", value);
+        }
+        ConfigCommands::SetTranscriptsDir { path } => {
+            let mut config =
+                CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+
+            if !path.exists() {
+                return Err(format!("Path does not exist: {}", path.display()));
+            }
+
+            let canonical = path
+                .canonicalize()
+                .map_err(|e| format!("Failed to resolve path: {}", e))?;
+
+            config.transcripts_dir = Some(canonical.clone());
+            config
+                .save()
+                .map_err(|e| format!("Failed to save config: {}", e))?;
+
+            println!("Set transcripts directory: {}", canonical.display());
         }
     }
     Ok(())
@@ -1597,7 +1628,10 @@ impl QueueRun {
             .await;
 
             match export_result {
-                Ok(output_path) => {
+                Ok(ExportJobResult {
+                    output_path,
+                    source_size,
+                }) => {
                     println!();
 
                     let output_size = match std::fs::metadata(&output_path) {
@@ -1639,55 +1673,57 @@ impl QueueRun {
 
                         let mut deleted = false;
                         if job.delete_original {
-                            let original_size: u64 = walkdir::WalkDir::new(&job.project_path)
-                                .into_iter()
-                                .filter_map(|e| e.ok())
-                                .filter_map(|e| e.metadata().ok())
-                                .filter(|m| m.is_file())
+                            let verified_size = std::fs::metadata(&output_path)
                                 .map(|m| m.len())
-                                .sum();
+                                .unwrap_or(0);
 
-                            let compression = if output_size > 0 {
-                                format!(
-                                    "{:.1}x compression",
-                                    original_size as f64 / output_size as f64
-                                )
-                            } else {
-                                "unknown".to_string()
-                            };
-                            println!("  Original size: {} bytes ({})", original_size, compression);
-
-                            let should_delete = if self.force {
-                                true
-                            } else if !std::io::stdin().is_terminal() {
+                            if verified_size != source_size || verified_size == 0 {
                                 eprintln!(
-                                    "  Warning: stdin is not interactive, skipping deletion (use --force in automation)"
+                                    "  ⚠ Size verification failed: source={} destination={} — skipping deletion",
+                                    source_size, verified_size
                                 );
-                                false
                             } else {
-                                print!(
-                                    "  Delete original recording at {}? [y/N]: ",
-                                    job.project_path.display()
-                                );
-                                std::io::Write::flush(&mut std::io::stdout()).unwrap();
-                                let mut input = String::new();
-                                std::io::stdin().read_line(&mut input).unwrap();
-                                input.trim().eq_ignore_ascii_case("y")
-                            };
+                                let original_size: u64 = walkdir::WalkDir::new(&job.project_path)
+                                    .into_iter()
+                                    .filter_map(|e| e.ok())
+                                    .filter_map(|e| e.metadata().ok())
+                                    .filter(|m| m.is_file())
+                                    .map(|m| m.len())
+                                    .sum();
 
-                            if should_delete {
-                                match std::fs::remove_dir_all(&job.project_path) {
-                                    Ok(_) => {
-                                        println!(
-                                            "  ✓ Deleted original: {}",
-                                            job.project_path.display()
-                                        );
-                                        deleted = true;
+                                let compression = if output_size > 0 {
+                                    format!(
+                                        "{:.1}x compression",
+                                        original_size as f64 / output_size as f64
+                                    )
+                                } else {
+                                    "unknown".to_string()
+                                };
+                                println!(
+                                    "  Original size: {} bytes ({})",
+                                    original_size, compression
+                                );
+                                println!(
+                                    "  Export verified: {} bytes match on destination",
+                                    verified_size
+                                );
+
+                                let should_delete = true;
+
+                                if should_delete {
+                                    match std::fs::remove_dir_all(&job.project_path) {
+                                        Ok(_) => {
+                                            println!(
+                                                "  ✓ Deleted original: {}",
+                                                job.project_path.display()
+                                            );
+                                            deleted = true;
+                                        }
+                                        Err(e) => eprintln!("  ⚠ Failed to delete original: {}", e),
                                     }
-                                    Err(e) => eprintln!("  ⚠ Failed to delete original: {}", e),
+                                } else {
+                                    println!("  Skipped deletion");
                                 }
-                            } else {
-                                println!("  Skipped deletion");
                             }
                         }
 
@@ -1736,13 +1772,38 @@ impl QueueRun {
     }
 }
 
+struct ExportJobResult {
+    output_path: PathBuf,
+    source_size: u64,
+}
+
 async fn export_job(
     project_path: &std::path::Path,
     settings: &QueueExportSettings,
     output_path: Option<&std::path::Path>,
     job_number: usize,
     total_jobs: usize,
-) -> Result<PathBuf, String> {
+) -> Result<ExportJobResult, String> {
+    if let Some(custom_output) = output_path {
+        let parent = custom_output.parent().unwrap_or(custom_output);
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Output directory not writable before export: {} ({})",
+                parent.display(),
+                e
+            )
+        })?;
+        let test_file = parent.join(".cap-write-test");
+        std::fs::write(&test_file, b"test").map_err(|e| {
+            format!(
+                "Output directory not writable before export: {} ({})",
+                parent.display(),
+                e
+            )
+        })?;
+        let _ = std::fs::remove_file(&test_file);
+    }
+
     let force_ffmpeg_decoder = match settings {
         QueueExportSettings::Mp4(s) => s.force_ffmpeg_decoder,
         QueueExportSettings::Gif(_) => false,
@@ -1801,6 +1862,10 @@ async fn export_job(
         }
     };
 
+    let source_size = std::fs::metadata(&exporter_output_path)
+        .map(|m| m.len())
+        .map_err(|e| format!("Failed to read source export size: {}", e))?;
+
     if let Some(custom_output) = output_path {
         let mut final_output = custom_output.to_path_buf();
         match settings {
@@ -1824,9 +1889,26 @@ async fn export_job(
         std::fs::copy(&exporter_output_path, &final_output)
             .map_err(|e| format!("Failed to copy to custom output path: {}", e))?;
 
-        Ok(final_output)
+        let dest_size = std::fs::metadata(&final_output)
+            .map(|m| m.len())
+            .map_err(|e| format!("Failed to verify destination file: {}", e))?;
+
+        if dest_size != source_size {
+            return Err(format!(
+                "Size mismatch after copy: source={} dest={} (destination may be corrupt)",
+                source_size, dest_size
+            ));
+        }
+
+        Ok(ExportJobResult {
+            output_path: final_output,
+            source_size,
+        })
     } else {
-        Ok(exporter_output_path)
+        Ok(ExportJobResult {
+            output_path: exporter_output_path,
+            source_size,
+        })
     }
 }
 
@@ -1836,6 +1918,334 @@ fn spawn_caffeinate() -> Option<std::process::Child> {
         .args(["-i"])
         .spawn()
         .ok()
+}
+
+#[derive(Args)]
+struct SyncArgs {
+    #[arg(long)]
+    suggest_delete: bool,
+
+    #[arg(long)]
+    transcripts_dir: Option<PathBuf>,
+}
+
+struct SyncRecording {
+    path: PathBuf,
+    pretty_name: String,
+    bundle_size: u64,
+    is_complete: bool,
+    export_path: Option<PathBuf>,
+    transcript_preview: Option<String>,
+}
+
+fn compute_dir_size(path: &std::path::Path) -> u64 {
+    walkdir::WalkDir::new(path)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn load_transcript_index(transcripts_dir: &std::path::Path) -> HashMap<String, String> {
+    let mut index: HashMap<String, String> = HashMap::new();
+
+    for entry in walkdir::WalkDir::new(transcripts_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
+            continue;
+        };
+
+        let source_files = val
+            .get("source_files")
+            .and_then(|v| v.as_array())
+            .or_else(|| val.get("sourceFiles").and_then(|v| v.as_array()));
+
+        let transcript = val.get("transcript").and_then(|v| v.as_str()).unwrap_or("");
+
+        if transcript.is_empty() {
+            continue;
+        }
+
+        let preview: String = transcript
+            .split_whitespace()
+            .take(20)
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let preview = if transcript.split_whitespace().count() > 20 {
+            format!("{}...", preview)
+        } else {
+            preview
+        };
+
+        if let Some(files) = source_files {
+            for f in files {
+                if let Some(s) = f.as_str() {
+                    let key = std::path::Path::new(s)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(s)
+                        .to_string();
+                    index.insert(key, preview.clone());
+                }
+            }
+        }
+
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            index.insert(stem.to_string(), preview);
+        }
+    }
+
+    index
+}
+
+fn run_sync(args: SyncArgs) -> Result<(), String> {
+    use colored::Colorize;
+
+    let config = CliConfig::load().map_err(|e| format!("Failed to load config: {}", e))?;
+    let queue = ExportQueue::load().map_err(|e| format!("Failed to load queue: {}", e))?;
+    let recordings_dir = config.get_recordings_dir();
+
+    if !recordings_dir.exists() {
+        return Err(format!(
+            "Recordings directory does not exist: {}",
+            recordings_dir.display()
+        ));
+    }
+
+    let output_dir = config.get_output_dir();
+
+    let mut export_files: HashMap<String, PathBuf> = HashMap::new();
+    if let Some(ref dir) = output_dir {
+        if dir.exists() {
+            for entry in std::fs::read_dir(dir)
+                .map_err(|e| format!("Failed to read output directory: {}", e))?
+            {
+                let Ok(entry) = entry else { continue };
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("mp4") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        export_files.insert(stem.to_string(), path);
+                    }
+                }
+            }
+        }
+    }
+
+    let transcripts_dir = args
+        .transcripts_dir
+        .or_else(|| config.get_transcripts_dir());
+
+    let transcript_index = transcripts_dir
+        .as_ref()
+        .filter(|d| d.exists())
+        .map(|d| load_transcript_index(d))
+        .unwrap_or_default();
+
+    let mut recordings: Vec<SyncRecording> = Vec::new();
+
+    for entry in std::fs::read_dir(&recordings_dir)
+        .map_err(|e| format!("Failed to read recordings directory: {}", e))?
+    {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+
+        if !path.is_dir() || !path.to_string_lossy().ends_with(".cap") {
+            continue;
+        }
+
+        let Ok(meta) = RecordingMeta::load_for_project(&path) else {
+            recordings.push(SyncRecording {
+                path,
+                pretty_name: "Unknown".to_string(),
+                bundle_size: 0,
+                is_complete: false,
+                export_path: None,
+                transcript_preview: None,
+            });
+            continue;
+        };
+
+        let is_complete = meta
+            .studio_meta()
+            .map(|sm| matches!(sm.status(), cap_project::StudioRecordingStatus::Complete))
+            .unwrap_or(false);
+
+        let pretty_name = meta.pretty_name.clone();
+        let bundle_size = compute_dir_size(&path);
+
+        let export_path = find_export_for_recording(&path, &pretty_name, &queue, &export_files);
+
+        let transcript_preview = transcript_index
+            .get(&pretty_name)
+            .or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|stem| transcript_index.get(stem))
+            })
+            .cloned();
+
+        recordings.push(SyncRecording {
+            path,
+            pretty_name,
+            bundle_size,
+            is_complete,
+            export_path,
+            transcript_preview,
+        });
+    }
+
+    recordings.sort_by(|a, b| a.pretty_name.cmp(&b.pretty_name));
+
+    let exported: Vec<&SyncRecording> = recordings
+        .iter()
+        .filter(|r| r.is_complete && r.export_path.is_some())
+        .collect();
+    let not_exported: Vec<&SyncRecording> = recordings
+        .iter()
+        .filter(|r| r.is_complete && r.export_path.is_none())
+        .collect();
+    let incomplete: Vec<&SyncRecording> = recordings.iter().filter(|r| !r.is_complete).collect();
+
+    println!(
+        "{}",
+        "╭─────────────────────────────────────────────────────────────╮".cyan()
+    );
+    println!(
+        "{}",
+        "│                      Recording Sync                         │".cyan()
+    );
+    println!(
+        "{}",
+        "╰─────────────────────────────────────────────────────────────╯".cyan()
+    );
+    println!();
+
+    println!(
+        "  {} recordings total  │  {} exported  │  {} not exported  │  {} incomplete",
+        recordings.len().to_string().white().bold(),
+        exported.len().to_string().green().bold(),
+        not_exported.len().to_string().yellow().bold(),
+        incomplete.len().to_string().dimmed()
+    );
+    println!();
+
+    if !exported.is_empty() {
+        println!("{} ({})", "Exported".green().bold(), exported.len());
+        for rec in &exported {
+            let size_str = format_bytes(rec.bundle_size);
+            print!(
+                "  {} {} {}",
+                "✓".green(),
+                rec.pretty_name.white(),
+                size_str.dimmed()
+            );
+            if let Some(ref preview) = rec.transcript_preview {
+                print!("\n    {} {}", "📝".dimmed(), preview.dimmed());
+            }
+            println!();
+        }
+        println!();
+    }
+
+    if !not_exported.is_empty() {
+        println!(
+            "{} ({})",
+            "Not Exported".yellow().bold(),
+            not_exported.len()
+        );
+        for rec in &not_exported {
+            let size_str = format_bytes(rec.bundle_size);
+            print!(
+                "  {} {} {}",
+                "○".yellow(),
+                rec.pretty_name.white(),
+                size_str.dimmed()
+            );
+            if let Some(ref preview) = rec.transcript_preview {
+                print!("\n    {} {}", "📝".dimmed(), preview.dimmed());
+            }
+            println!();
+        }
+        println!();
+    }
+
+    if !incomplete.is_empty() {
+        println!("{} ({})", "Incomplete".dimmed(), incomplete.len());
+        for rec in &incomplete {
+            let size_str = format_bytes(rec.bundle_size);
+            println!(
+                "  {} {} {}",
+                "⚠".dimmed(),
+                rec.pretty_name.dimmed(),
+                size_str.dimmed()
+            );
+        }
+        println!();
+    }
+
+    if args.suggest_delete && !exported.is_empty() {
+        let total_reclaimable: u64 = exported.iter().map(|r| r.bundle_size).sum();
+        println!(
+            "{}",
+            "Suggested for deletion (exported + verified):".red().bold()
+        );
+        for rec in &exported {
+            if rec.export_path.as_ref().is_some_and(|p| p.exists()) {
+                println!(
+                    "  {} {} ({})",
+                    "🗑".red(),
+                    rec.path.display().to_string().dimmed(),
+                    format_bytes(rec.bundle_size).white()
+                );
+            }
+        }
+        println!();
+        println!(
+            "  Total reclaimable: {}",
+            format_bytes(total_reclaimable).green().bold()
+        );
+    }
+
+    Ok(())
+}
+
+fn find_export_for_recording(
+    recording_path: &std::path::Path,
+    pretty_name: &str,
+    queue: &ExportQueue,
+    export_files: &HashMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    for job in &queue.jobs {
+        if job.status != JobStatus::Completed {
+            continue;
+        }
+        if job.project_path == recording_path {
+            if let Some(ref output) = job.output_path {
+                if output.exists() {
+                    return Some(output.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(path) = export_files.get(pretty_name) {
+        return Some(path.clone());
+    }
+
+    None
 }
 
 #[tokio::main]
@@ -1858,25 +2268,15 @@ async fn main() -> Result<(), String> {
     let cli = Cli::parse();
 
     match cli.command {
-        None => match run_interactive_queue_hub() {
-            Ok(HubAction::RunExports) => {
-                let runner = QueueRun {
-                    dry_run: false,
-                    no_caffeinate: false,
-                    force: false,
-                    min_output_size: 1048576,
-                };
-                if let Err(e) = runner.run().await {
-                    eprintln!("Export error: {e}");
-                    std::process::exit(1);
-                }
-            }
-            Ok(HubAction::Quit) => {}
-            Err(e) => {
-                eprintln!("Error: {e}");
+        None => {
+            if let Err(e) = run_sync(SyncArgs {
+                suggest_delete: false,
+                transcripts_dir: None,
+            }) {
+                eprintln!("Sync error: {e}");
                 std::process::exit(1);
             }
-        },
+        }
         Some(Commands::Export(e)) => {
             if let Err(e) = e.run().await {
                 eprint!("Export failed: {e}")
@@ -1939,6 +2339,13 @@ async fn main() -> Result<(), String> {
                 std::process::exit(1);
             }
         }
+        Some(Commands::Sync(sync_args)) => {
+            if let Err(e) = run_sync(sync_args) {
+                eprintln!("Sync error: {e}");
+                std::process::exit(1);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         Some(Commands::Record(RecordArgs { command, args })) => match command {
             Some(RecordCommands::Screens) => {
                 let screens = cap_recording::screen_capture::list_displays();
@@ -1979,26 +2386,8 @@ window {}:
 
                 let mut info = vec![];
                 for camera_info in cameras {
-                    // let format = RequestedFormat::new::<RgbAFormat>(
-                    //     RequestedFormatType::AbsoluteHighestFrameRate,
-                    // );
-
-                    // let Ok(mut camera) = Camera::new(camera_info.index().clone(), format) else {
-                    //     continue;
-                    // };
-
                     info.push(json!({
-                        // "model_id": camera_info.model_id().to_string(),
                         "display_name": camera_info.display_name()
-                        // "index": camera_info.index().to_string(),
-                        // "name": camera_info.human_name(),
-                        // "pixel_format": camera.frame_format(),
-                        // "formats":  camera
-                        // 		.compatible_camera_formats()
-                        //   	.unwrap()
-                        //    	.into_iter()
-                        //     .map(|f| format!("{}x{}@{}fps", f.resolution().x(), f.resolution().y(), f.frame_rate()))
-                        //     .collect::<Vec<_>>()
                     }));
                 }
 
