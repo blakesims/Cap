@@ -14,7 +14,7 @@ use ffmpeg::{
 };
 
 thread_local! {
-    static HW_PIX_FMT: Cell<AVPixelFormat> = const { Cell::new(AVPixelFormat::AV_PIX_FMT_NONE) };
+    pub static HW_PIX_FMT: Cell<AVPixelFormat> = const { Cell::new(AVPixelFormat::AV_PIX_FMT_NONE) };
 }
 
 unsafe extern "C" fn get_format(
@@ -42,7 +42,7 @@ unsafe extern "C" fn get_format(
 
 pub struct HwDevice {
     pub device_type: AVHWDeviceType,
-    ctx: *mut AVBufferRef,
+    pub ctx: *mut AVBufferRef,
 }
 
 impl HwDevice {

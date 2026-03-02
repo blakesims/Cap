@@ -210,7 +210,7 @@ impl FfmpegDecoder {
                 }
                 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                 {
-                    None
+                    Some(AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI)
                 }
             } else {
                 None

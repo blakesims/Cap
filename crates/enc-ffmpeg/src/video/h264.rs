@@ -13,6 +13,9 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::base::EncoderBase;
 
+#[cfg(target_os = "linux")]
+use super::vaapi::{VaapiDeviceCtx, VaapiFramesCtx, upload_to_vaapi};
+
 fn is_420(format: ffmpeg::format::Pixel) -> bool {
     format
         .descriptor()
@@ -192,6 +195,12 @@ impl H264EncoderBuilder {
         bpp: f32,
         external_conversion: bool,
     ) -> Result<H264Encoder, H264EncoderError> {
+        let is_vaapi = codec.name() == "h264_vaapi";
+
+        // For VAAPI: encoder needs VAAPI pixel format (hw surfaces),
+        // but we still convert input → NV12 in software, then upload to VAAPI surfaces.
+        let sw_format = ffmpeg::format::Pixel::NV12;
+
         let encoder_supports_input_format = codec
             .video()
             .ok()
@@ -200,12 +209,19 @@ impl H264EncoderBuilder {
 
         let mut needs_pixel_conversion = false;
 
-        let output_format = if encoder_supports_input_format {
+        let output_format = if is_vaapi {
+            // VAAPI encoder format is VAAPI (hw surfaces), software conversion targets NV12
+            needs_pixel_conversion = input_config.pixel_format != sw_format;
+            ffmpeg::format::Pixel::VAAPI
+        } else if encoder_supports_input_format {
             input_config.pixel_format
         } else {
             needs_pixel_conversion = true;
-            ffmpeg::format::Pixel::NV12
+            sw_format
         };
+
+        // For VAAPI, the converter targets NV12 (not VAAPI), upload happens later
+        let converter_target = if is_vaapi { sw_format } else { output_format };
 
         debug!(
             encoder = %codec.name(),
@@ -213,10 +229,22 @@ impl H264EncoderBuilder {
             output_format = ?output_format,
             needs_pixel_conversion = needs_pixel_conversion,
             external_conversion = external_conversion,
+            is_vaapi = is_vaapi,
             "Encoder pixel format configuration"
         );
 
-        if is_420(output_format)
+        if !is_vaapi
+            && is_420(output_format)
+            && (!output_width.is_multiple_of(2) || !output_height.is_multiple_of(2))
+        {
+            return Err(H264EncoderError::InvalidOutputDimensions {
+                width: output_width,
+                height: output_height,
+            });
+        }
+
+        // For VAAPI, check NV12 dimensions instead
+        if is_vaapi
             && (!output_width.is_multiple_of(2) || !output_height.is_multiple_of(2))
         {
             return Err(H264EncoderError::InvalidOutputDimensions {
@@ -237,7 +265,7 @@ impl H264EncoderBuilder {
 
         let converter = if external_conversion {
             debug!(
-                output_format = ?output_format,
+                output_format = ?converter_target,
                 output_width = output_width,
                 output_height = output_height,
                 "External conversion enabled, skipping internal converter"
@@ -254,7 +282,7 @@ impl H264EncoderBuilder {
                 input_config.pixel_format,
                 input_config.width,
                 input_config.height,
-                output_format,
+                converter_target,
                 output_width,
                 output_height,
                 flags,
@@ -264,10 +292,10 @@ impl H264EncoderBuilder {
                         encoder = %codec.name(),
                         src_format = ?input_config.pixel_format,
                         src_size = %format!("{}x{}", input_config.width, input_config.height),
-                        dst_format = ?output_format,
+                        dst_format = ?converter_target,
                         dst_size = %format!("{}x{}", output_width, output_height),
                         needs_scaling = needs_scaling,
-                        "Created SOFTWARE scaler for pixel format conversion (CPU-intensive)"
+                        "Created SOFTWARE scaler for pixel format conversion"
                     );
                     Some(context)
                 }
@@ -275,7 +303,7 @@ impl H264EncoderBuilder {
                     if needs_pixel_conversion {
                         error!(
                             "Failed to create converter from {:?} to {:?}: {:?}",
-                            input_config.pixel_format, output_format, e
+                            input_config.pixel_format, converter_target, e
                         );
                         return Err(H264EncoderError::PixFmtNotSupported(
                             input_config.pixel_format,
@@ -292,6 +320,24 @@ impl H264EncoderBuilder {
             );
             None
         };
+
+        // Create VAAPI hardware contexts if needed
+        #[cfg(target_os = "linux")]
+        let vaapi_ctx = if is_vaapi {
+            let device = VaapiDeviceCtx::new()?;
+            let frames = VaapiFramesCtx::new(
+                &device,
+                output_width,
+                output_height,
+                sw_format,
+                20, // surface pool size
+            )?;
+            Some((device, frames))
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let vaapi_ctx: Option<()> = None;
 
         let mut encoder_ctx = context::Context::new_with_codec(codec);
 
@@ -315,6 +361,19 @@ impl H264EncoderBuilder {
                 ffmpeg::ffi::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
         }
 
+        // Attach VAAPI hardware frames context to encoder before opening
+        #[cfg(target_os = "linux")]
+        if let Some((ref _device, ref frames)) = vaapi_ctx {
+            let frames_ref = frames.new_ref().map_err(|e| {
+                error!("Failed to create VAAPI frames ref: {:?}", e);
+                H264EncoderError::FFmpeg(e)
+            })?;
+            unsafe {
+                (*encoder.as_mut_ptr()).hw_frames_ctx = frames_ref;
+            }
+            info!("Attached VAAPI hw_frames_ctx to encoder");
+        }
+
         let bitrate = get_bitrate(
             output_width,
             output_height,
@@ -334,7 +393,7 @@ impl H264EncoderBuilder {
 
         let converted_frame_pool = if converter.is_some() {
             Some(frame::Video::new(
-                output_format,
+                converter_target,
                 output_width,
                 output_height,
             ))
@@ -353,6 +412,8 @@ impl H264EncoderBuilder {
             input_width: input_config.width,
             input_height: input_config.height,
             converted_frame_pool,
+            #[cfg(target_os = "linux")]
+            vaapi_ctx,
         })
     }
 }
@@ -368,6 +429,8 @@ pub struct H264Encoder {
     input_width: u32,
     input_height: u32,
     converted_frame_pool: Option<frame::Video>,
+    #[cfg(target_os = "linux")]
+    vaapi_ctx: Option<(VaapiDeviceCtx, VaapiFramesCtx)>,
 }
 
 pub struct ConversionRequirements {
@@ -419,7 +482,7 @@ impl H264Encoder {
         self.base
             .update_pts(&mut frame, timestamp, &mut self.encoder);
 
-        let frame_to_send = if let Some(converter) = &mut self.converter {
+        let sw_frame = if let Some(converter) = &mut self.converter {
             let pts = frame.pts();
             let converted = self.converted_frame_pool.as_mut().unwrap();
             converter
@@ -431,8 +494,19 @@ impl H264Encoder {
             &frame
         };
 
+        // Upload to VAAPI surface if using hardware encoding
+        #[cfg(target_os = "linux")]
+        if let Some((ref _device, ref frames_ctx)) = self.vaapi_ctx {
+            let hw_frame = upload_to_vaapi(frames_ctx, sw_frame)
+                .map_err(QueueFrameError::Encode)?;
+            self.base
+                .send_frame(&hw_frame, output, &mut self.encoder)
+                .map_err(QueueFrameError::Encode)?;
+            return Ok(());
+        }
+
         self.base
-            .send_frame(frame_to_send, output, &mut self.encoder)
+            .send_frame(sw_frame, output, &mut self.encoder)
             .map_err(QueueFrameError::Encode)?;
 
         Ok(())
@@ -447,10 +521,20 @@ impl H264Encoder {
     ) -> Result<(), QueueFrameError> {
         self.base.update_pts(frame, timestamp, &mut self.encoder);
 
-        let frame_to_send = if let Some(converter) = &mut self.converter {
+        // For VAAPI: converter_target is NV12, not VAAPI
+        #[cfg(target_os = "linux")]
+        let converter_target_format = if self.vaapi_ctx.is_some() {
+            ffmpeg::format::Pixel::NV12
+        } else {
+            self.output_format
+        };
+        #[cfg(not(target_os = "linux"))]
+        let converter_target_format = self.output_format;
+
+        let sw_frame = if let Some(converter) = &mut self.converter {
             let pts = frame.pts();
             let converted = converted_frame.get_or_insert_with(|| {
-                frame::Video::new(self.output_format, self.output_width, self.output_height)
+                frame::Video::new(converter_target_format, self.output_width, self.output_height)
             });
             converter
                 .run(frame, converted)
@@ -461,8 +545,19 @@ impl H264Encoder {
             frame as &frame::Video
         };
 
+        // Upload to VAAPI surface if using hardware encoding
+        #[cfg(target_os = "linux")]
+        if let Some((ref _device, ref frames_ctx)) = self.vaapi_ctx {
+            let hw_frame = upload_to_vaapi(frames_ctx, sw_frame)
+                .map_err(QueueFrameError::Encode)?;
+            self.base
+                .send_frame(&hw_frame, output, &mut self.encoder)
+                .map_err(QueueFrameError::Encode)?;
+            return Ok(());
+        }
+
         self.base
-            .send_frame(frame_to_send, output, &mut self.encoder)
+            .send_frame(sw_frame, output, &mut self.encoder)
             .map_err(QueueFrameError::Encode)?;
 
         Ok(())
@@ -486,6 +581,17 @@ impl H264Encoder {
 
         self.base
             .update_pts(&mut frame, timestamp, &mut self.encoder);
+
+        // Upload to VAAPI surface if using hardware encoding
+        #[cfg(target_os = "linux")]
+        if let Some((ref _device, ref frames_ctx)) = self.vaapi_ctx {
+            let hw_frame = upload_to_vaapi(frames_ctx, &frame)
+                .map_err(QueueFrameError::Encode)?;
+            self.base
+                .send_frame(&hw_frame, output, &mut self.encoder)
+                .map_err(QueueFrameError::Encode)?;
+            return Ok(());
+        }
 
         self.base
             .send_frame(&frame, output, &mut self.encoder)
@@ -659,7 +765,7 @@ fn get_codec_and_options(
             "h264_videotoolbox" => {
                 options.set("realtime", "true");
                 options.set("prio_speed", "true");
-                options.set("profile", "baseline");
+                options.set("profile", "main");
             }
             "h264_nvenc" => {
                 options.set("preset", "p4");

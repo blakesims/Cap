@@ -5,7 +5,7 @@ use ffmpeg::{
     sys::{AVHWDeviceType, EAGAIN},
     util as avutil,
 };
-use ffmpeg_hw_device::{CodecContextExt, HwDevice};
+use ffmpeg_hw_device::{CodecContextExt, CodecExt, HwDevice};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use tempfile::NamedTempFile;
@@ -255,48 +255,86 @@ impl FFmpegDecoder {
 
         let stream_index = input_stream.index();
 
-        let mut decoder = avcodec::Context::from_parameters(input_stream.parameters())
+        let decoder_ctx = avcodec::Context::from_parameters(input_stream.parameters())
             .map_err(|e| format!("decoder context / {e}"))?
-            .decoder()
-            .video()
-            .map_err(|e| format!("video decoder / {e}"))?;
+            .decoder();
 
-        decoder.set_time_base(input_stream.time_base());
-
-        let width = decoder.width();
-        let height = decoder.height();
+        // Read dimensions before opening
+        let width = unsafe { (*decoder_ctx.as_ptr()).width as u32 };
+        let height = unsafe { (*decoder_ctx.as_ptr()).height as u32 };
 
         let hw_caps = get_hw_decoder_capabilities();
         let exceeds_hw_limits =
             width > hw_caps.max_width || height > hw_caps.max_height || !hw_caps.supports_hw_decode;
 
+        // Set up HW acceleration BEFORE opening the codec.
+        // FFmpeg requires hw_device_ctx on the context before avcodec_open2.
         let hw_device = hw_device_type.and_then(|hw_device_type| {
             if exceeds_hw_limits {
                 warn!(
                     "Video dimensions {width}x{height} exceed hardware decoder limits ({}x{}), using software decode",
                     hw_caps.max_width, hw_caps.max_height
                 );
-                configure_software_threading(&mut decoder, width, height);
-                None
-            } else {
-                match decoder.try_use_hw_device(hw_device_type) {
-                    Ok(device) => {
-                        info!(
-                            "Using hardware acceleration for {width}x{height} video (device: {:?})",
-                            hw_device_type
-                        );
-                        Some(device)
-                    }
-                    Err(error) => {
-                        warn!("Failed to enable hardware decoder: {error:?}, falling back to optimized software decode");
-                        configure_software_threading(&mut decoder, width, height);
-                        None
-                    }
-                }
+                return None;
             }
+
+            let codec = avcodec::decoder::find(decoder_ctx.id())?;
+            let hw_config = codec.hw_configs().find(|&config| unsafe {
+                (*config).device_type == hw_device_type
+                    && (*config).methods
+                        & (ffmpeg::sys::AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32)
+                        == 1
+            });
+
+            let hw_config = match hw_config {
+                Some(config) => config,
+                None => {
+                    warn!("Codec does not support {:?} hardware acceleration", hw_device_type);
+                    return None;
+                }
+            };
+
+            let mut hw_device_ctx = std::ptr::null_mut();
+            let ret = unsafe {
+                ffmpeg::sys::av_hwdevice_ctx_create(
+                    &mut hw_device_ctx,
+                    hw_device_type,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ret < 0 {
+                warn!("Failed to create HW device context for {:?}", hw_device_type);
+                return None;
+            }
+
+            // Set hw pix fmt for get_hwframe() and hw_device_ctx before open
+            let hw_pix_fmt = unsafe { (*hw_config).pix_fmt };
+            ffmpeg_hw_device::HW_PIX_FMT.with(|f| f.set(hw_pix_fmt));
+            unsafe {
+                let ctx = decoder_ctx.as_ptr() as *mut ffmpeg::sys::AVCodecContext;
+                (*ctx).hw_device_ctx = ffmpeg::sys::av_buffer_ref(hw_device_ctx);
+            }
+
+            info!(
+                "Using hardware acceleration for {width}x{height} video (device: {:?})",
+                hw_device_type
+            );
+
+            Some(HwDevice {
+                device_type: hw_device_type,
+                ctx: hw_device_ctx,
+            })
         });
 
-        if hw_device.is_none() && hw_device_type.is_none() {
+        // Now open the decoder (avcodec_open2 sees hw_device_ctx)
+        let mut decoder = decoder_ctx.video()
+            .map_err(|e| format!("video decoder / {e}"))?;
+
+        decoder.set_time_base(input_stream.time_base());
+
+        if hw_device.is_none() {
             configure_software_threading(&mut decoder, width, height);
         }
 
