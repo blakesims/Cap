@@ -104,6 +104,9 @@ function InProgressRecordingInner() {
 	const [recordingFailure, setRecordingFailure] = createSignal<string | null>(
 		null,
 	);
+	const [diskSpaceWarning, setDiskSpaceWarning] = createSignal<string | null>(
+		null,
+	);
 	const [issuePanelVisible, setIssuePanelVisible] = createSignal(false);
 	const [issueKey, setIssueKey] = createSignal("");
 	const [cameraWindowOpen, setCameraWindowOpen] = createSignal(false);
@@ -135,6 +138,8 @@ function InProgressRecordingInner() {
 			);
 		if (disconnectedInputs.camera)
 			issues.push("Camera disconnected. Reconnect it to continue recording.");
+		const diskWarning = diskSpaceWarning();
+		if (diskWarning) issues.push(diskWarning);
 		const failure = recordingFailure();
 		if (failure) issues.push(failure);
 		return issues;
@@ -191,6 +196,7 @@ function InProgressRecordingInner() {
 			case "Started":
 				setDisconnectedInputs({ microphone: false, camera: false });
 				setRecordingFailure(null);
+				setDiskSpaceWarning(null);
 				setState({ variant: "recording" });
 				setStart(Date.now());
 				break;
@@ -227,6 +233,19 @@ function InProgressRecordingInner() {
 			case "Failed":
 				setRecordingFailure(payload.error);
 				break;
+			case "DiskSpaceLow": {
+				const gb = payload.available_gb.toFixed(1);
+				if (payload.available_gb < 5) {
+					setDiskSpaceWarning(
+						`Disk space critically low (${gb} GB). Recording has been stopped and saved automatically.`,
+					);
+				} else {
+					setDiskSpaceWarning(
+						`Low disk space (${gb} GB remaining). Recording will auto-stop at 5 GB to protect your footage.`,
+					);
+				}
+				break;
+			}
 		}
 	});
 

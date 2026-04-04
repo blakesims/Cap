@@ -359,6 +359,7 @@ pub enum RecordingEvent {
     Failed { error: String },
     InputLost { input: RecordingInputKind },
     InputRestored { input: RecordingInputKind },
+    DiskSpaceLow { available_gb: f64 },
 }
 
 #[derive(Serialize, Type)]
@@ -461,6 +462,113 @@ pub fn format_project_name<'a>(
     result.into_owned()
 }
 
+const DISK_SPACE_BLOCK_GB: f64 = 1.0;
+const DISK_SPACE_FORCE_STOP_GB: f64 = 5.0;
+const DISK_SPACE_AUTO_PAUSE_GB: f64 = 7.0;
+const DISK_SPACE_WARN_GB: f64 = 10.0;
+const DISK_SPACE_CHECK_INTERVAL_SECS: u64 = 5;
+
+fn get_available_disk_space_gb(path: &Path) -> Option<f64> {
+    use sysinfo::Disks;
+    let disks = Disks::new_with_refreshed_list();
+
+    let mut best_match: Option<(&sysinfo::Disk, usize)> = None;
+    for disk in disks.iter() {
+        if path.starts_with(disk.mount_point()) {
+            let mount_point_len = disk.mount_point().as_os_str().len();
+            if best_match.is_none_or(|(_, len)| mount_point_len > len) {
+                best_match = Some((disk, mount_point_len));
+            }
+        }
+    }
+
+    best_match.map(|(disk, _)| disk.available_space() as f64 / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn spawn_disk_space_monitor(app: AppHandle, recordings_dir: PathBuf) {
+    spawn_actor(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(DISK_SPACE_CHECK_INTERVAL_SECS)).await;
+
+            {
+                let state = app.state::<crate::ArcLock<App>>();
+                let state = state.read().await;
+                if matches!(state.recording_state, RecordingState::None) {
+                    break;
+                }
+            }
+
+            let Some(available_gb) = get_available_disk_space_gb(&recordings_dir) else {
+                continue;
+            };
+
+            if available_gb < DISK_SPACE_FORCE_STOP_GB {
+                error!(
+                    available_gb,
+                    "Disk space dangerously low, force-stopping recording to save footage"
+                );
+                RecordingEvent::DiskSpaceLow { available_gb }
+                    .emit(&app)
+                    .ok();
+
+                let state_lock = app.state::<crate::ArcLock<App>>();
+                let mut state = state_lock.write().await;
+                if let Some(current_recording) = state.clear_current_recording() {
+                    match current_recording.stop().await {
+                        Ok(completed) => {
+                            let recording_dir = completed.project_path().clone();
+                            handle_recording_end(
+                                app.clone(),
+                                Ok(completed),
+                                &mut state,
+                                recording_dir,
+                            )
+                            .await
+                            .ok();
+                            RecordingEvent::Stopped.emit(&app).ok();
+                        }
+                        Err(e) => {
+                            error!("Failed to stop recording during disk space emergency: {e}");
+                            RecordingEvent::Failed {
+                                error: format!(
+                                    "Recording stopped due to low disk space but may be incomplete: {e}"
+                                ),
+                            }
+                            .emit(&app)
+                            .ok();
+                        }
+                    }
+                }
+                break;
+            } else if available_gb < DISK_SPACE_AUTO_PAUSE_GB {
+                warn!(
+                    available_gb,
+                    "Disk space critically low, auto-pausing recording"
+                );
+
+                RecordingEvent::DiskSpaceLow { available_gb }
+                    .emit(&app)
+                    .ok();
+
+                let state = app.state::<crate::ArcLock<App>>();
+                let state = state.read().await;
+                if let Some(recording) = state.current_recording() {
+                    if let Ok(paused) = recording.is_paused().await {
+                        if !paused {
+                            recording.pause().await.ok();
+                            RecordingEvent::Paused.emit(&app).ok();
+                        }
+                    }
+                }
+            } else if available_gb < DISK_SPACE_WARN_GB {
+                RecordingEvent::DiskSpaceLow { available_gb }
+                    .emit(&app)
+                    .ok();
+            }
+        }
+    });
+}
+
 #[tauri::command]
 #[specta::specta]
 #[tracing::instrument(name = "recording", skip_all)]
@@ -471,6 +579,22 @@ pub async fn start_recording(
 ) -> Result<RecordingAction, String> {
     if !matches!(state_mtx.read().await.recording_state, RecordingState::None) {
         return Err("Recording already in progress".to_string());
+    }
+
+    let recordings_base_dir = app.path().app_data_dir().unwrap().join("recordings");
+    if let Some(available_gb) = get_available_disk_space_gb(&recordings_base_dir) {
+        if available_gb < DISK_SPACE_BLOCK_GB {
+            return Err(format!(
+                "Not enough disk space to start recording ({:.1} GB remaining). Free up space and try again.",
+                available_gb
+            ));
+        }
+        if available_gb < DISK_SPACE_WARN_GB {
+            warn!(available_gb, "Low disk space at recording start");
+            RecordingEvent::DiskSpaceLow { available_gb }
+                .emit(&app)
+                .ok();
+        }
     }
 
     let general_settings = GeneralSettingsStore::get(&app).ok().flatten();
@@ -492,8 +616,6 @@ pub async fn start_recording(
 
     let filename = project_name.replace(":", ".");
     let filename = format!("{}.cap", sanitize_filename::sanitize(&filename));
-
-    let recordings_base_dir = app.path().app_data_dir().unwrap().join("recordings");
 
     let project_file_path = recordings_base_dir.join(&cap_utils::ensure_unique_filename(
         &filename,
@@ -912,6 +1034,8 @@ pub async fn start_recording(
 
     let _ = RecordingEvent::Started.emit(&app);
     let _ = RecordingStarted.emit(&app);
+
+    spawn_disk_space_monitor(app.clone(), recordings_base_dir);
 
     spawn_actor({
         let app = app.clone();

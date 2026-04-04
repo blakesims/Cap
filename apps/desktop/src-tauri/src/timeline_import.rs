@@ -181,7 +181,10 @@ pub enum TimelineImportError {
     EmptyOverlayItems { index: usize },
 
     #[error("Empty text in overlay {overlay_index}, item {item_index}")]
-    EmptyOverlayItemText { overlay_index: usize, item_index: usize },
+    EmptyOverlayItemText {
+        overlay_index: usize,
+        item_index: usize,
+    },
 
     #[error("Negative delay in overlay {overlay_index}, item {item_index}: {delay}")]
     NegativeOverlayItemDelay {

@@ -69,7 +69,12 @@ cd apps/web && pnpm dev          # Start Next.js dev server
 
 # Desktop (apps/desktop)
 cd apps/desktop && pnpm dev      # Start SolidStart + Tauri dev
-pnpm tauri:build                 # Build desktop app (release)
+```
+
+### Desktop Build & Deploy (IMPORTANT)
+**ALWAYS use `scripts/build-deploy.sh` to build and install the desktop app.** Do NOT run `pnpm tauri:build` or `pnpm build:tauri` directly — the built app requires code signing of bundled Spacedrive/ffmpeg dylibs, and without signing macOS will refuse to launch the app (SIGABRT, "Library not loaded", team ID mismatch). The script handles everything: build, install to /Applications, sign all dylibs with the local `cap-dev-signing` identity, and verify.
+```bash
+./scripts/build-deploy.sh       # Build, sign, install, verify — the ONLY way to deploy desktop
 ```
 
 ## Development Environment Guidelines
